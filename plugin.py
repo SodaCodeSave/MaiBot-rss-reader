@@ -62,8 +62,8 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_CONCURRENT_FETCHES = 5
 DEFAULT_MAX_ITEMS_PER_FEED = 30
 DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
-# 一次注入最多几条，剩下的下一轮再来：每条连标题、链接、摘要约 0.8 KB，三十条约 24 KB。停机一夜后几十个源
-# 一起补上时，不至于一条消息就占满聊天的上下文
+# 一次注入最多几条，剩下的下一轮再来：实测每条连标题、链接、摘要 0.3 到 1.3 KB，三十条最多约 40 KB。
+# 停机一夜后几十个源一起补上时，不至于一条消息就占满聊天的上下文
 MAX_ITEMS_PER_APPEND = 30
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
@@ -80,7 +80,7 @@ _Data = TypeVar("_Data")
 # --------------------------------------------------------------------------- #
 
 # 拉取子进程（feed_child.py）的上限。实测（2026-12，CPython 3.13，整个子进程）：
-#   20 个常见的源            2 KiB 到 2.8 MiB，0.1 到 0.5 CPU 秒，地址空间峰值 45 到 61 MiB
+#   20 个常见的源            3 KiB 到 2.8 MiB，0.1 到 0.5 CPU 秒，地址空间峰值 45 到 61 MiB
 #   最大的三个播客源         5.3 / 10.1 / 19.9 MiB，2.0 / 2.4 / 5.4 CPU 秒，87 / 125 / 203 MiB
 #   造的 31 MiB，一整段文字  0.8 CPU 秒，300 MiB
 _CHILD_LIMITS = {
@@ -121,6 +121,7 @@ async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssIt
     # 一个源从开始到解析完的总时长：下载给单次超时的两倍，解析给它的 CPU 上限
     wall_seconds = 2 * cfg.request_timeout_seconds + _CHILD_LIMITS["cpu_seconds"]
     pipe = asyncio.subprocess.PIPE
+    # 环境变量照旧继承：代理与证书的设置在里面
     try:
         child = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -1146,6 +1147,8 @@ class RssReaderPlugin(MaiBotPlugin):
             return
         cfg = self._rss()
         urls = list(self._collect_feed_index())
+        if not urls:
+            return
         gate = asyncio.Semaphore(cfg.max_concurrent_fetches)
 
         async def fetch(url: str) -> tuple[str, list[RssItem]]:

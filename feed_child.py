@@ -36,7 +36,7 @@ except ImportError as exc:
     print(json.dumps({"error": f"缺少依赖 {exc.name}：重启 MaiBot 会按 _manifest.json 自动安装"}))
     sys.exit()
 
-# 进聊天前每一项截到的长度，按 22 个真实的源（2026-12，457 条）量过：
+# 进聊天前每一项截到的长度，按 21 个真实的源（2026-12，457 条）量过：
 # 摘要用来决定要不要打开原文。六成条目的摘要本来就不到 500 字符，更长的多是播客介绍、论文摘要和全文
 _MAX_SUMMARY_CHARS = 500
 _MAX_TITLE_CHARS = 300  # 最长 239
