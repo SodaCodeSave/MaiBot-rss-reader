@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import hashlib
 import ipaddress
@@ -47,6 +48,8 @@ _MAX_URL_CHARS = 2000
 # NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _TAG_RE = re.compile(r"<[^>]+>")
+# 2026/12/25、2026.12.25、2026年12月25日：feedparser 只读出年份，月份取今天的、日期取 1（6.0.14 实测）
+_YMD_RE = re.compile(r"^\s*(\d{4})\s*[/.年]\s*(\d{1,2})\s*[/.月]\s*(\d{1,2})日?")
 
 
 class Refused(Exception):
@@ -199,8 +202,28 @@ def _clip(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _ymd_date(text: str) -> Any:
+    """上面几种写法换成横线，再交给 feedparser 自己读（时间与时区照认）。"""
+    iso, found = _YMD_RE.subn(lambda match: f"{match[1]}-{match[2]:0>2}-{match[3]:0>2}", text)
+    return feedparser.datetimes._parse_date(iso) if found else None
+
+
+feedparser.registerDateHandler(_ymd_date)
+
+
 def _entry_date(entry: Any) -> str:
     return str(entry.get("published") or entry.get("updated") or "").strip()
+
+
+def _entry_moment(entry: Any) -> int | None:
+    """条目的时刻（UTC 时间戳），读不出来是 None。先后只按它排，插件不再自己读日期文字。"""
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not parsed:
+        return None
+    try:
+        return calendar.timegm(parsed)
+    except (ValueError, OverflowError):  # 0000-00-00 之类：feedparser 照样给出公元 0 年
+        return None
 
 
 def _entry_id(entry: Any, feed_url: str) -> str:
@@ -229,13 +252,13 @@ def parse(content: bytes, url: str, *, max_items: int) -> dict[str, Any]:
         raise Refused("响应内容不是有效的 RSS/Atom feed")
     # 没有可读日期的排在后面，彼此保持源里的先后
     entries = sorted(
-        parsed.entries,
-        key=lambda entry: entry.get("published_parsed") or entry.get("updated_parsed") or (0,),
+        ((_entry_moment(entry), entry) for entry in parsed.entries),
+        key=lambda pair: float("-inf") if pair[0] is None else pair[0],
         reverse=True,
     )
     title = _clip(parsed.feed.get("title"), _MAX_TITLE_CHARS) or _clip(url, _MAX_TITLE_CHARS)
-    items: dict[str, dict[str, str]] = {}
-    for entry in entries:
+    items: dict[str, dict[str, Any]] = {}
+    for moment, entry in entries:
         if len(items) == max_items:
             break
         item_id = _entry_id(entry, url)
@@ -246,6 +269,7 @@ def parse(content: bytes, url: str, *, max_items: int) -> dict[str, Any]:
                 "link": _clip(entry.get("link"), _MAX_URL_CHARS),
                 "summary": _entry_summary(entry),
                 "published": _clip(_entry_date(entry), _MAX_DATE_CHARS),
+                "timestamp": moment,
                 "feed_name": title,
                 "feed_url": url,
             }

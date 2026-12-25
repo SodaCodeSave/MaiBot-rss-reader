@@ -19,33 +19,10 @@ def _templates() -> TemplateValues:
 
 
 def test_sort_items_by_published_desc():
-    items = [
-        RssItem("1", "旧", "", "", "2024-01-01", "a", "u"),
-        RssItem("2", "新", "", "", "2025-06-01", "a", "u"),
-    ]
-    assert sort_items_by_published(items)[0].title == "新"
-
-
-def test_sorting_compares_moments_not_texts():
-    """0.4.3 按文字排 RSS 2.0 的日期，也就是按星期几的名字。"""
-    newest_first = [
-        "Fri, 25 Dec 2026 00:00:00 GMT",
-        "2026-12-25T07:30:00+08:00",  # 24 日 23:30 UTC
-        "Thu, 24 Dec 2026 15:00:00 -0800",  # 24 日 23:00 UTC
-        "2026-12-24T22:00:00Z",
-        "Mon, 02 Jun 2025 00:00:00 GMT",
-        "2025-06-01",
-        "Wed, 01 Jan 2025 00:00:00 GMT",
-        "昨天",
-        "",
-        "Fri, 25 Dec 2026 00:00:00 +" + "9" * 30,
-        "0001-01-01T00:00:00+14:00",
-    ]
-    newest_first.insert(7, newest_first.pop())  # 公元 1 年，早，但读得出来
-    items = [RssItem(str(n), "t", "", "", date, "f", "u") for n, date in enumerate(newest_first)]
-    # 读不出日期的彼此保持原来的先后
-    shuffled = items[4:8] + items[:4] + items[8:]
-    assert [item.published for item in sort_items_by_published(shuffled)] == newest_first
+    """只按子进程给的时刻排，日期文字不看；没有时刻的在后面，彼此保持原来的先后。"""
+    moments = [None, 100, -5, None, 200]
+    items = [RssItem(str(n), "t", "", "", "2099-01-01", "a", "u", moment) for n, moment in enumerate(moments)]
+    assert [item.id for item in sort_items_by_published(items)] == ["4", "1", "2", "0", "3"]
 
 
 def test_format_items():

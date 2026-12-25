@@ -17,7 +17,6 @@ import sys
 import tomllib
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from types import UnionType
@@ -103,6 +102,7 @@ class RssItem:
     published: str
     feed_name: str
     feed_url: str
+    timestamp: int | None = None  # 子进程读出的时刻（UTC）；0.4.3 存下的条目没有
 
 
 class FeedError(Exception):
@@ -170,20 +170,6 @@ def _render(template: str, **values: Any) -> str:
     return re.sub(r"\{(\w+)\}", lambda match: str(values.get(match[1], match[0])), template)
 
 
-def _published_timestamp(value: str) -> float:
-    """日期文字（Atom 用 ISO 8601，RSS 2.0 用 RFC 822）换成 UTC 时间戳；没写时区的当作 UTC。
-
-    读不出来的排在所有日期之后。文字由源的主人写，年份可以大到溢出（较旧的 Python 抛 OverflowError）。
-    """
-    for parse in (datetime.fromisoformat, parsedate_to_datetime):
-        try:
-            moment = parse(value)
-        except (ValueError, OverflowError):
-            continue
-        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
-    return float("-inf")
-
-
 def parse_keywords(raw: str) -> list[str]:
     """将逗号或空格分隔的关键词字符串解析为列表。"""
     if not raw or not raw.strip():
@@ -219,8 +205,8 @@ def filter_items_by_keywords(items: Sequence[RssItem], keywords: Sequence[str]) 
 
 
 def sort_items_by_published(items: Sequence[RssItem]) -> list[RssItem]:
-    """新的在前。"""
-    return sorted(items, key=lambda item: _published_timestamp(item.published), reverse=True)
+    """新的在前；没有时刻的排在后面，彼此保持原来的先后。"""
+    return sorted(items, key=lambda item: float("-inf") if item.timestamp is None else item.timestamp, reverse=True)
 
 
 def format_item(item: RssItem, templates: _TemplateConfig) -> str:
@@ -383,6 +369,7 @@ def _item_from_dict(data: dict[str, Any]) -> RssItem:
         published=str(data.get("published", "")),
         feed_name=str(data.get("feed_name", "")),
         feed_url=str(data.get("feed_url", "")),
+        timestamp=data.get("timestamp"),
     )
 
 

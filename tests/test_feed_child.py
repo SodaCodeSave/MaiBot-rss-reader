@@ -1,6 +1,7 @@
 """feed_child.py 里的函数：出站防护与解析（子进程整个跑起来的测试在 test_fetch.py）。"""
 
 import socket
+from datetime import datetime
 from hashlib import sha256
 
 import httpx
@@ -134,6 +135,7 @@ def test_parse():
                 "link": "https://example.com/1",
                 "summary": "摘要",
                 "published": "Mon, 01 Jan 2024 00:00:00 GMT",
+                "timestamp": 1704067200,
                 "feed_name": "测试源",
                 "feed_url": FEED,
             }
@@ -153,6 +155,34 @@ def test_the_newest_items_are_kept_whatever_their_order_in_the_feed():
     assert kept == ["id-新", "id-中"]
     kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=9)["items"]]
     assert kept == ["id-新", "id-中", "id-旧", "id-无日期"]
+
+
+def test_the_moment_of_each_way_of_writing_a_date():
+    """0.4.3 按文字排 RSS 2.0 的日期，也就是按星期几的名字；feedparser 把斜线等写法只读出年份。"""
+    newest_first = [
+        ("2026/12/25 10:00:00 +0800", "2026-12-25 02:00:00"),
+        ("Fri, 25 Dec 2026 00:00:00 GMT", "2026-12-25 00:00:00"),
+        ("2026-12-25T07:30:00+08:00", "2026-12-24 23:30:00"),
+        ("Thu, 24 Dec 2026 15:00:00 -0800", "2026-12-24 23:00:00"),
+        ("2026年12月24日 22:30", "2026-12-24 22:30:00"),
+        ("2026.12.3", "2026-12-03 00:00:00"),
+        ("2026/1/5", "2026-01-05 00:00:00"),
+        ("25 Dec 2025", "2025-12-25 00:00:00"),
+        ("1969-07-20T20:17:40Z", "1969-07-20 20:17:40"),
+        # 读不出来的排在后面，彼此保持源里的先后
+        ("昨天", None),
+        ("", None),
+        ("0000-00-00", None),
+        ("0001-01-01T00:00:00+14:00", None),
+        ("Fri, 25 Dec 2026 00:00:00 +" + "9" * 30, None),
+    ]
+    shuffled = newest_first[4:9] + newest_first[:4] + newest_first[9:]
+    feed = rss(*(item(newest_first.index(entry), entry[0]) for entry in shuffled))
+    parsed = feed_child.parse(feed, FEED, max_items=30)["items"]
+    assert [entry["id"] for entry in parsed] == [f"id-{n}" for n in range(len(newest_first))]
+    assert [entry["timestamp"] for entry in parsed] == [
+        moment and int(datetime.fromisoformat(f"{moment}+00:00").timestamp()) for _, moment in newest_first
+    ]
 
 
 def test_texts_are_cut_and_put_on_one_line():

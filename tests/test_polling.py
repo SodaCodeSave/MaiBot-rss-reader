@@ -221,6 +221,21 @@ def test_an_append_is_limited_by_its_size_too(tmp_path, server, template, append
     asyncio.run(main())
 
 
+def test_dates_written_with_slashes_still_order_two_feeds(tmp_path, server):
+    """两个源各 30 条，只差一天：列出的 30 条应当全是新的那个源的。"""
+    server.pages["/old"] = rss(*(item(f"old-{n}", "2026/12/24 10:00:00") for n in range(30)))
+    server.pages["/new"] = rss(*(item(f"new-{n}", "2026/12/25 10:00:00") for n in range(30)))
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/old")), (CHAT_A, server.url("/new"))])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        content = (await plugin.handle_query_rss_feeds(stream_id=CHAT_A))["content"]
+        assert content.count("### 条目new-") == 30 and "### 条目old-" not in content
+
+    asyncio.run(main())
+
+
 def test_what_waits_is_bounded_and_a_flooding_feed_displaces_no_other(tmp_path, server, feed):
     async def main():
         bench = Bench(tmp_path, [(CHAT_A, server.url("/flood")), (CHAT_A, feed)], max_items_per_feed=5)

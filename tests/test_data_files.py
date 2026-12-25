@@ -84,7 +84,10 @@ def test_the_state_file_keeps_the_shape_0_4_3_reads(tmp_path, server):
         await (await bench.start())._poll_once()
         state = json.loads((bench.data / STATE).read_text())["feeds"][url]
         assert state["initialized"] is True and state["seen_ids"] == ["id-1"]
-        assert set(state["items"][0]) == {"id", "title", "link", "summary", "published", "feed_name", "feed_url"}
+        assert set(state["items"][0]) == {
+            "id", "title", "link", "summary", "published", "feed_name", "feed_url",
+            "timestamp",  # 0.4.3 按名字读，多出的不看
+        }
         assert state["last_fetch"].endswith("+00:00")
 
     asyncio.run(main())
