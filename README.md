@@ -135,7 +135,7 @@ name = "IEEE Spectrum 首页"
 - 从开始到解析完，`request_timeout_seconds` 的两倍再加 30 秒（默认 70 秒）
 - `add_rss_feed` 里的那一次拉取最多 80 秒，不随 `request_timeout_seconds` 调大：宿主只等这个工具 90 秒
 - 只请求并接受一层 gzip 或 deflate 压缩；套两层的、br、zstd 一律拒绝。重定向回答的正文不读
-- 每个源看按日期最新的 `max_items_per_feed` 条，和源里排在最前的 `max_items_per_feed` 条（热榜、“最近更新”一类的源，新来的条目日期可以很旧或者没有；整个源都是旧的在前时不看这些），所以一次最多两倍；摘要取前 500 字，标题取前 300 字
+- 每个源看按日期最新的 `max_items_per_feed` 条，和源里排在最前的 `max_items_per_feed` 条（热榜、“最近更新”一类的源，新来的条目日期可以很旧或者没有），所以一次最多两倍；摘要取前 500 字，标题取前 300 字
 
 ## 行为说明
 
