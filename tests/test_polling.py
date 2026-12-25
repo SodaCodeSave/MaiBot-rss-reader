@@ -236,6 +236,49 @@ def test_dates_written_with_slashes_still_order_two_feeds(tmp_path, server):
     asyncio.run(main())
 
 
+def _titles(bench: Bench) -> list[str]:
+    return [line[4:] for line in bench.host.texts(CHAT_A).splitlines() if line.startswith("### ")]
+
+
+def test_a_hot_list_brings_everything_that_enters_it(tmp_path, server):
+    """热榜：按名次排，日期是各条最早发表的时候。新上榜的排在最前，日期比榜上的都旧，或者没有日期。
+    只看按日期最新的 30 条时，36 条新的只来得了一部分。"""
+    board = [item(f"0-{n}", f"01 Jan {2060 - n} 00:00:00 GMT") for n in range(50)]
+    server.pages["/hot"] = rss(*board)
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/hot"))])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        entered = []
+        for turn in range(1, 13):
+            entered += [f"条目{turn}-{n}" for n in range(3)]
+            board[:] = [item(f"{turn}-{n}", "01 Jan 2000 00:00:00 GMT" if n else "") for n in range(3)] + board[:-3]
+            server.pages["/hot"] = rss(*board)
+            await plugin._poll_once()
+        assert sorted(_titles(bench)) == sorted(entered)
+
+    asyncio.run(main())
+
+
+def test_one_poll_can_bring_twice_the_limit_and_all_of_it_arrives(tmp_path, server):
+    """榜整个换了一遍，排在最前的 30 条和按日期最新的 30 条完全不同。"""
+    server.pages["/hot"] = rss(item(0))
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/hot"))])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages["/hot"] = rss(
+            *(item(f"top-{n}", "01 Jan 2000 00:00:00 GMT") for n in range(30)),
+            *(item(f"late-{n}", "01 Jan 2030 00:00:00 GMT") for n in range(30)),
+        )
+        await plugin._poll_once()
+        assert sorted(_titles(bench)) == sorted(f"条目{kind}-{n}" for kind in ("top", "late") for n in range(30))
+
+    asyncio.run(main())
+
+
 def test_what_waits_of_a_feed_taken_out_of_the_config_is_not_sent(tmp_path, server):
     """聊天 A 两个源拿掉一个，聊天 B 唯一的源拿掉；最后一个订阅都不剩。"""
     server.pages.update({"/x": rss(item("x0")), "/y": rss(item("y0"))})
@@ -364,11 +407,11 @@ def test_what_waits_is_bounded_and_a_flooding_feed_displaces_no_other(tmp_path, 
         for turn in range(1, 5):
             server.pages["/flood"] = rss(*(item(f"洪{turn}-{n}", "Fri, 01 Jan 2999 00:00:00 GMT") for n in range(5)))
             await plugin._poll_once()
-        assert len(plugin._state.pending(CHAT_A)) == 6
+        assert len(plugin._state.pending(CHAT_A)) == 11  # 每源两倍的 max_items_per_feed，加上另一个源的一条
         bench.host.append_errors.clear()
         await plugin._poll_once()
         text = bench.host.texts(CHAT_A)
-        assert "条目2" in text and text.count("条目洪4-") == 5 and "洪3" not in text
+        assert "条目2" in text and text.count("条目洪4-") == 5 and text.count("条目洪3-") == 5 and "洪2" not in text
 
     asyncio.run(main())
 

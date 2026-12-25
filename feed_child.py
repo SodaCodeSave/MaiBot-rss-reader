@@ -264,22 +264,20 @@ def _entry_summary(entry: Any) -> str:
 
 
 def parse(content: bytes, url: str, *, max_items: int) -> dict[str, Any]:
-    """解析出 feed 标题与最新的 max_items 个条目，新的在前，同一个 ID 只留一条。"""
+    """解析出 feed 标题与条目：按日期最新的 max_items 个（新的在前），接着是源里排在最前的 max_items 个
+    里还没有的。同一个 ID 只留一条，所以最多两倍。"""
     # 直接给 bytes 的话，feedparser 会先拿它当文件名去打开：正文是 /dev/zero 的源会读个没完
     parsed = feedparser.parse(BytesIO(content))
     if not parsed.get("version") and not parsed.entries:
         raise Refused("响应内容不是有效的 RSS/Atom feed")
     # 没有可读日期的排在后面，彼此保持源里的先后
-    entries = sorted(
-        ((_entry_moment(entry), entry) for entry in parsed.entries),
-        key=lambda pair: float("-inf") if pair[0] is None else pair[0],
-        reverse=True,
-    )
+    listed = [(_entry_moment(entry), entry) for entry in parsed.entries]
+    newest = sorted(listed, key=lambda pair: float("-inf") if pair[0] is None else pair[0], reverse=True)
     title = _clip(parsed.feed.get("title"), _MAX_TITLE_CHARS) or _clip(url, _MAX_TITLE_CHARS)
     items: dict[str, dict[str, Any]] = {}
-    for moment, entry in entries:
-        if len(items) == max_items:
-            break
+    # 源自己排在最前的也要看（0.4.3 看的正是这些）：热榜、“最近更新”一类的源，新来的条目日期可以比
+    # 三十条都旧，或者没有日期
+    for moment, entry in [*newest[:max_items], *listed[:max_items]]:
         item_id = _entry_id(entry, url)
         if item_id not in items:
             items[item_id] = {

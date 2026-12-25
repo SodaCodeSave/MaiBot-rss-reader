@@ -135,20 +135,20 @@ name = "IEEE Spectrum 首页"
 - 从开始到解析完，`request_timeout_seconds` 的两倍再加 30 秒（默认 70 秒）
 - `add_rss_feed` 里的那一次拉取最多 80 秒，不随 `request_timeout_seconds` 调大：宿主只等这个工具 90 秒
 - 只请求并接受一层 gzip 或 deflate 压缩；套两层的、br、zstd 一律拒绝。重定向回答的正文不读
-- 每个源只看最新的 `max_items_per_feed` 条；摘要取前 500 字，标题取前 300 字
+- 每个源看按日期最新的 `max_items_per_feed` 条，和源里排在最前的 `max_items_per_feed` 条（热榜、“最近更新”一类的源，新来的条目日期可以很旧或者没有），所以一次最多两倍；摘要取前 500 字，标题取前 300 字
 
 ## 行为说明
 
 - **首次拉取**：某 feed 第一次被拉取时只建立基线（记录已见条目），不会触发 proactive，避免启动时轰炸用户
 - **新内容通知**：仅对真正的新条目注入内部上下文并触发 proactive；默认 intent 明确说明 RSS **不会直接发给用户**，仅供麦麦自己阅读，鼓励按需抓取原文、自主决定是否分享
 - **[塑料内存条](https://github.com/yufei-pan/MaiBot-plastic-memory-plugin)**：本插件不依赖便利贴插件；可与塑料内存条配合，麦麦若判断不宜立刻打扰用户，可先记下稍后再聊
-- **送不进去的内容**：聊天已暂停、刚启动会话还没有载入时，新条目留在 `rss_state.json` 里，每一轮再试，送到为止；每个聊天替每个源最多留最新的 `max_items_per_feed` 条。宿主没有及时回答时不知道送到了没有，也会再送一次
+- **送不进去的内容**：聊天已暂停、刚启动会话还没有载入时，新条目留在 `rss_state.json` 里，每一轮再试，送到为止；每个聊天替每个源最多留两倍 `max_items_per_feed` 条（默认 60，一次拉取最多带来这么多），超出时丢掉最早的。宿主没有及时回答时不知道送到了没有，也会再送一次
 - **取消的订阅**：用 `remove_rss_feed` 取消、从配置里删掉、或关掉聊天流的 `enabled`（只停配置里的源）之后，这些源还在等着送的条目一并丢掉
 - **分次注入**：一次注入最多 30 条、约 40,000 字；等着的更多时（比如停机很久之后）同一轮里接着分几次送完，等得久的在前，最后只触发一次 proactive。中间有一次没送进去就停下，剩下的下一轮再试
 - **`/rss` 与 `query_rss_feeds`** 显示的是最近一次轮询的结果，不会当场去拉取
 - **未配置 stream**：`/rss` 命令静默无响应；`query_rss_feeds` 返回「没有 RSS 订阅」提示
 - **双来源订阅**：`config.toml` 中的订阅与麦麦通过 `add_rss_feed` 添加的订阅在运行时合并；后者保存在 `rss_bot_feeds.json`。`remove_rss_feed` 只取消后者
-- **`rss_state.json` 体积**：缓存与等待投递的条目按 `max_items_per_feed` 有界；已见 ID 按 `max_seen_ids_per_feed`（默认 500）裁剪，先忘掉离开源最久的
+- **`rss_state.json` 体积**：缓存与等待投递的条目每个源最多两倍 `max_items_per_feed`；已见 ID 按 `max_seen_ids_per_feed`（默认 500）裁剪，先忘掉离开源最久的
 
 ### 工具与命令
 

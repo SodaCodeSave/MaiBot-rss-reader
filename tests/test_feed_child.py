@@ -151,8 +151,9 @@ def test_the_newest_items_are_kept_whatever_their_order_in_the_feed():
         item("中", "Mon, 02 Jun 2025 00:00:00 GMT"),
         item("新", "Fri, 25 Dec 2026 00:00:00 GMT"),
     )
-    kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=2)["items"]]
-    assert kept == ["id-新", "id-中"]
+    # 按日期最新的一条，和源里排在最前的一条
+    kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=1)["items"]]
+    assert kept == ["id-新", "id-无日期"]
     kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=9)["items"]]
     assert kept == ["id-新", "id-中", "id-旧", "id-无日期"]
 

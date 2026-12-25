@@ -878,8 +878,8 @@ class RssSectionConfig(PluginConfigBase):
         default=None,
         ge=1,
         description=(
-            "每个 feed 只看最新的这么多条：缓存、查询，以及聊天暂时送不进去时替它留着的都按这个数。"
-            "留空使用插件内置默认"
+            "每个 feed 看按日期最新的这么多条，和源里排在最前的这么多条；/rss 与查询最多显示这么多条，"
+            "聊天暂时送不进去时每个 feed 替它最多留两倍。留空使用插件内置默认"
         ),
         json_schema_extra={"placeholder": str(DEFAULT_MAX_ITEMS_PER_FEED)},
     )
@@ -1176,7 +1176,8 @@ class RssReaderPlugin(MaiBotPlugin):
             elif url in index:
                 new_items = self._state.update_feed(url, result[1], max_seen_ids=self._max_seen_ids())
                 for stream_id, name in index[url]:
-                    self._state.queue(stream_id, _named(new_items, name), max_per_feed=cfg.max_items_per_feed)
+                    # 一次拉取一个源最多带来两倍的条数（见 feed_child.parse），等着的上限不能比它小
+                    self._state.queue(stream_id, _named(new_items, name), max_per_feed=2 * cfg.max_items_per_feed)
         self._state.save()
 
         # 按“谁还有东西等着”投递，订阅一个不剩的聊天也在内
