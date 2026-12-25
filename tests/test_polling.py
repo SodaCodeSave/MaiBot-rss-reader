@@ -554,7 +554,7 @@ def test_each_portion_is_on_disk_before_the_next_goes(tmp_path, server):
 
 
 def test_on_a_full_disk_the_tools_say_what_is_true(tmp_path, server, feed, monkeypatch, caplog):
-    """订阅没能写盘就是没有改；只有状态没能写盘时，改动算数，状态下一轮再写。"""
+    """订阅没能写盘就是没有改；只有状态没能写盘时，改动算数，日志里留一行。"""
     real = os.fsync
     writes = []
 

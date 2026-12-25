@@ -1405,7 +1405,7 @@ class RssReaderPlugin(MaiBotPlugin):
         try:
             await self._state.save()
         except OSError as exc:
-            self.ctx.logger.warning("rss_state.json 没能写盘，下一轮再写: %s", exc)
+            self.ctx.logger.warning("rss_state.json 没能写盘，下次写盘时补上: %s", exc)
 
     @Tool(
         "remove_rss_feed",
