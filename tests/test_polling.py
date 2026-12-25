@@ -1,6 +1,7 @@
 """轮询、投递与订阅管理：真的插件与子进程，本机上的假源，按宿主真实形状回答的假宿主。"""
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -240,5 +241,93 @@ def test_an_address_that_cannot_be_added(tmp_path, server):
         answer = await plugin.handle_add_rss_feed(server.url("/feed"), stream_id=CHAT_A)
         assert "内网/保留地址" in answer["content"]
         assert plugin._feeds_from_bot(CHAT_A) == [] and server.requests == []
+
+    asyncio.run(main())
+
+
+def test_a_feed_the_bot_added_can_be_removed(tmp_path, server, feed):
+    other = server.url("/other")
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed)])
+        plugin = await bench.start()
+        server.pages["/other"] = rss(item(5), title="Other News")
+        for chat in (CHAT_A, CHAT_B):
+            assert "已为当前聊天流添加" in (await plugin.handle_add_rss_feed(other, stream_id=chat))["content"]
+        await plugin._poll_once()
+        bench.host.append_errors = {CHAT_A: PAUSED, CHAT_B: PAUSED}
+        server.pages["/other"] = rss(item(6), item(5))
+        await plugin._poll_once()
+
+        async def remove(text: str, chat: str = CHAT_A) -> str:
+            return (await plugin.handle_remove_rss_feed(text, stream_id=chat))["content"]
+
+        # 配置文件里的留着，说清楚是谁的；不认识的列出能取消的
+        assert "配置文件" in await remove(feed)
+        assert "Other News" in await remove("没有这个")
+        # 名称不看大小写与空白；还在等的条目不再送，别的聊天不受影响
+        assert "已取消" in await remove(" other  news ")
+        bench.host.append_errors = {}
+        plugin = await bench.start()
+        await plugin._poll_once()
+        assert plugin._feeds_from_bot(CHAT_A) == []
+        assert bench.host.texts(CHAT_A) == "" and "条目6" in bench.host.texts(CHAT_B)
+
+        # 最后一个订阅也取消：不再拉取；以后重新添加从新的基线开始
+        assert "已取消" in await remove(other, CHAT_B)
+        server.requests.clear()
+        await plugin._poll_once()
+        assert server.requests == ["/feed"]
+        server.pages["/other"] = rss(item(9), item(8))
+        await plugin.handle_add_rss_feed(other, stream_id=CHAT_A)
+        await plugin._poll_once()
+        assert bench.host.texts(CHAT_A) == ""
+
+    asyncio.run(main())
+
+
+def test_two_feeds_with_one_name_are_told_apart_by_address(tmp_path, server):
+    urls = [server.url("/one"), server.url("/two")]
+
+    async def main():
+        plugin = await Bench(tmp_path, []).start()
+        for path, url in zip(("/one", "/two"), urls):
+            server.pages[path] = rss(item(1), title="同名")
+            await plugin.handle_add_rss_feed(url, stream_id=CHAT_A)
+        answer = (await plugin.handle_remove_rss_feed("同名", stream_id=CHAT_A))["content"]
+        assert all(url in answer for url in urls) and len(plugin._feeds_from_bot(CHAT_A)) == 2
+        await plugin.handle_remove_rss_feed(urls[0], stream_id=CHAT_A)
+        assert plugin._feeds_from_bot(CHAT_A) == [(urls[1], "同名")]
+
+    asyncio.run(main())
+
+
+def test_a_feed_removed_while_it_is_being_fetched_stays_removed(tmp_path, server):
+    url = server.url("/slow")
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        plugin = await bench.start()
+        server.pages["/slow"] = rss(item(1))
+        await plugin.handle_add_rss_feed(url, stream_id=CHAT_A)
+        arrived, answer = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow(request):
+            loop.call_soon_threadsafe(arrived.set)
+            answer.wait(10)
+            body = rss(item(2), item(1))
+            request.send_response(200)
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+
+        server.pages["/slow"] = slow
+        poll = asyncio.create_task(plugin._poll_once())
+        await arrived.wait()
+        await plugin.handle_remove_rss_feed(url, stream_id=CHAT_A)
+        answer.set()
+        await poll
+        assert bench.host.appended == [] and plugin._state._feeds == {} and plugin._state.pending(CHAT_A) == []
 
     asyncio.run(main())

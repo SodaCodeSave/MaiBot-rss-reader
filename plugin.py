@@ -334,6 +334,11 @@ def _item_from_dict(data: dict[str, Any]) -> RssItem:
     )
 
 
+def _comparable(text: str) -> str:
+    """比较名称或地址时不看大小写与空白。"""
+    return "".join(text.split()).casefold()
+
+
 def _named(items: Sequence[RssItem], name: str) -> list[RssItem]:
     """换上这个聊天给源起的名字；没起名的用源自己的标题。"""
     return [replace(item, feed_name=name) for item in items] if name else list(items)
@@ -429,6 +434,13 @@ class BotFeedsStore:
         self._streams.setdefault(normalized_stream, []).append(entry)
         return True
 
+    def remove_feed(self, stream_id: str, url: str) -> None:
+        left = [entry for entry in self._streams.get(stream_id, []) if entry.url != url]
+        if left:
+            self._streams[stream_id] = left
+        else:
+            self._streams.pop(stream_id, None)
+
 
 class RssState:
     """各源的已见列表与缓存，和还没有送进聊天的条目。改动由调用者 ``save``。"""
@@ -476,12 +488,16 @@ class RssState:
         if waiting:
             self._pending[stream_id] = waiting
 
+    def forget_feed(self, feed_url: str) -> None:
+        """没有聊天再订阅它：以后重新添加时从新的基线开始。"""
+        self._feeds.pop(feed_url, None)
+
     def pending(self, stream_id: str) -> list[RssItem]:
         return list(self._pending.get(stream_id, []))
 
-    def settle(self, stream_id: str, delivered: Sequence[RssItem]) -> None:
-        """这些条目送到了，不再等。"""
-        waiting = [item for item in self._pending.get(stream_id, []) if item not in delivered]
+    def settle(self, stream_id: str, done: Sequence[RssItem]) -> None:
+        """这些条目送到了（或者不再要了），不用再等。"""
+        waiting = [item for item in self._pending.get(stream_id, []) if item not in done]
         if waiting:
             self._pending[stream_id] = waiting
         else:
@@ -1245,6 +1261,8 @@ class RssReaderPlugin(MaiBotPlugin):
                 required=False,
             ),
         ],
+        # 宿主默认只等 60 秒，默认配置下 fetch_feed 最多用 70 秒
+        timeout_ms=90_000,
     )
     async def handle_add_rss_feed(self, url: str, name: str = "", **kwargs: Any) -> dict[str, Any]:
         stream_id = str(kwargs.get("stream_id") or "").strip()
@@ -1272,10 +1290,55 @@ class RssReaderPlugin(MaiBotPlugin):
             return {"content": f"当前聊天流已订阅该 RSS：{normalized_url}"}
         self._bot_feeds.save()
         if not polled:
+            self._state.forget_feed(normalized_url)
             self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())
             self._state.save()
 
         return {"content": f"已为当前聊天流添加 RSS：{display_name}（{normalized_url}）"}
+
+    @Tool(
+        "remove_rss_feed",
+        description=(
+            "取消当前聊天流的一个 RSS/Atom 订阅。有人不想再看某个源、或某个源总在刷屏或内容不合适时使用。"
+            "只能取消你用 add_rss_feed 添加的；写在配置文件里的由管理员修改。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="feed",
+                param_type=ToolParamType.STRING,
+                description="要取消的订阅：地址或显示名称",
+                required=True,
+            ),
+        ],
+    )
+    async def handle_remove_rss_feed(self, feed: str, **kwargs: Any) -> dict[str, Any]:
+        stream_id = str(kwargs.get("stream_id") or "").strip()
+        if self._state is None or self._bot_feeds is None:
+            return {"content": "插件尚未完成加载，请稍后重试。"}
+
+        def matching(feeds: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            wanted = _comparable(feed)
+            return [entry for entry in feeds if wanted in map(_comparable, entry)]
+
+        own = self._feeds_from_bot(stream_id)
+        found = matching(own)
+        if len(found) != 1:
+            if not found and matching(self._feeds_from_config(stream_id)):
+                return {"content": f"「{feed}」写在配置文件里，只有管理员能在插件配置中删除。"}
+            reason = f"有 {len(found)} 个订阅叫「{feed}」，请改用地址。" if found else f"没有找到你添加的订阅「{feed}」。"
+            return {"content": f"{reason}你在当前聊天流添加的订阅：\n{self._format_feed_list_lines(found or own)}"}
+
+        [(url, name)] = found
+        self._bot_feeds.remove_feed(stream_id, url)
+        self._bot_feeds.save()
+        if not self._has_effective_feed_url(stream_id, url):
+            waiting = self._state.pending(stream_id)
+            self._state.settle(stream_id, [item for item in waiting if item.feed_url == url])
+        if url not in self._collect_feed_index():
+            self._state.forget_feed(url)
+        self._state.save()
+        still = "，但配置文件里也有这个源，仍会继续推送" if self._has_effective_feed_url(stream_id, url) else ""
+        return {"content": f"已取消当前聊天流的 RSS 订阅：{name or url}（{url}）{still}"}
 
     @Tool(
         "query_rss_feeds",
