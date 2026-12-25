@@ -65,6 +65,10 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 # 三十条普通条目不超过约 40,000 字；每一项都顶到截断长度时三十条是九万多字，所以字数也要限
 MAX_ITEMS_PER_APPEND = 30
 MAX_CHARS_PER_APPEND = 40_000
+# add_rss_feed 向宿主声明的超时：宿主默认只等 60 秒，而默认配置下一次拉取最多用 70 秒
+_ADD_TIMEOUT_MS = 90_000
+# 其中留给拉取的：单次超时调得再大，也在宿主放弃之前结束，剩 10 秒写两个文件、把回答送回去
+_ADD_FETCH_SECONDS = 80
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
 # 模板里的示例聊天流。很多人原样留着（订阅由麦麦自己加），宿主里没有这样的聊天：不为它们拉取，
@@ -1314,8 +1318,7 @@ class RssReaderPlugin(MaiBotPlugin):
                 required=False,
             ),
         ],
-        # 宿主默认只等 60 秒，默认配置下 fetch_feed 最多用 70 秒
-        timeout_ms=90_000,
+        timeout_ms=_ADD_TIMEOUT_MS,
     )
     async def handle_add_rss_feed(self, url: str, name: str = "", **kwargs: Any) -> dict[str, Any]:
         stream_id = str(kwargs.get("stream_id") or "").strip()
@@ -1332,9 +1335,12 @@ class RssReaderPlugin(MaiBotPlugin):
             return {"content": f"当前聊天流已订阅该 RSS：{normalized_url}"}
 
         try:
-            title, items = await fetch_feed(normalized_url, self._rss())
+            async with asyncio.timeout(_ADD_FETCH_SECONDS):
+                title, items = await fetch_feed(normalized_url, self._rss())
         except FeedError as exc:
             return {"content": f"无法添加 RSS：{exc}（{normalized_url}）"}
+        except TimeoutError:
+            return {"content": f"无法添加 RSS：{_ADD_FETCH_SECONDS} 秒内没有取回并解析完（{normalized_url}）"}
 
         display_name = name.strip() or title
         # 别的聊天已在轮询的源不动它的已见列表：上次轮询之后的新条目还没有投给它们

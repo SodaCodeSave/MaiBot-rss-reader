@@ -9,7 +9,7 @@ import pytest
 
 import plugin as plugin_module
 from conftest import CHAT_A, CHAT_B, Bench, item, rss
-from plugin import CONFIG_RELOAD_SCOPE_SELF
+from plugin import CONFIG_RELOAD_SCOPE_SELF, RssReaderPlugin
 
 PAUSED = "聊天回复已暂停"
 
@@ -367,6 +367,39 @@ def test_an_address_that_cannot_be_added(tmp_path, server):
         assert plugin._feeds_from_bot(CHAT_A) == [] and server.requests == []
 
     asyncio.run(main())
+
+
+def test_adding_a_feed_gives_up_before_the_host_does(tmp_path, server, monkeypatch):
+    """单次超时调到 50 秒时一次拉取可以用 130 秒，宿主 90 秒就不等了。"""
+    declared = next(
+        component["metadata"]["timeout_ms"]
+        for component in RssReaderPlugin().get_components()
+        if component["name"] == "add_rss_feed"
+    )
+    assert getattr(plugin_module, "_ADD_FETCH_SECONDS", declared) < declared / 1000
+    monkeypatch.setattr(plugin_module, "_ADD_FETCH_SECONDS", 1, raising=False)
+    gone = threading.Event()
+
+    def drip(request):
+        request.send_response(200)
+        request.end_headers()
+        try:
+            for _ in range(200):  # 最多 10 秒
+                request.wfile.write(b" ")
+                time.sleep(0.05)
+        except OSError:
+            gone.set()
+
+    server.pages["/drip"] = drip
+
+    async def main():
+        plugin = await Bench(tmp_path, [], request_timeout_seconds=50).start()
+        answer = await asyncio.wait_for(plugin.handle_add_rss_feed(server.url("/drip"), stream_id=CHAT_A), 8)
+        assert "1 秒内没有取回" in answer["content"]
+        assert plugin._feeds_from_bot(CHAT_A) == []
+
+    asyncio.run(main())
+    assert gone.wait(5)  # 子进程也结束了
 
 
 def test_a_feed_the_bot_added_can_be_removed(tmp_path, server, feed):
