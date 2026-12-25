@@ -262,6 +262,26 @@ def test_a_hot_list_brings_everything_that_enters_it(tmp_path, server):
     asyncio.run(main())
 
 
+def test_a_feed_listed_oldest_first_sends_only_what_is_new(tmp_path, server):
+    """最新 100 条、旧的在前的源：每来一条，开头掉一条。后面的旧条目挪进前 30 名，不是新的。"""
+
+    def page(first: int) -> bytes:
+        return rss(*(item(n, f"01 Jan {1900 + n} 00:00:00 GMT") for n in range(first, first + 100)))
+
+    server.pages["/old"] = page(0)
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/old"))])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        for first in (1, 2, 3):
+            server.pages["/old"] = page(first)
+            await plugin._poll_once()
+        assert _titles(bench) == ["条目100", "条目101", "条目102"]
+
+    asyncio.run(main())
+
+
 def test_one_poll_can_bring_twice_the_limit_and_all_of_it_arrives(tmp_path, server):
     """榜整个换了一遍，排在最前的 30 条和按日期最新的 30 条完全不同。"""
     server.pages["/hot"] = rss(item(0))
@@ -271,7 +291,7 @@ def test_one_poll_can_bring_twice_the_limit_and_all_of_it_arrives(tmp_path, serv
         plugin = await bench.start()
         await plugin._poll_once()
         server.pages["/hot"] = rss(
-            *(item(f"top-{n}", "01 Jan 2000 00:00:00 GMT") for n in range(30)),
+            *(item(f"top-{n}", f"01 Jan {2000 - n} 00:00:00 GMT") for n in range(30)),
             *(item(f"late-{n}", "01 Jan 2030 00:00:00 GMT") for n in range(30)),
         )
         await plugin._poll_once()
