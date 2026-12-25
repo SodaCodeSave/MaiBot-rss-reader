@@ -7,23 +7,18 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import ipaddress
 import json
 import os
-import shutil
 import re
+import shutil
+import sys
 import tomllib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
-from html import unescape
 from pathlib import Path
 from collections.abc import Mapping
 from types import UnionType
 from typing import Any, Protocol, Sequence, Union, get_args, get_origin
-from urllib.parse import urlparse
-
-import httpx
 
 from maibot_sdk import Command, CONFIG_RELOAD_SCOPE_SELF, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.config import validate_plugin_config
@@ -67,117 +62,23 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
 
-_TAG_RE = re.compile(r"<[^>]+>")
-
 
 # --------------------------------------------------------------------------- #
-# 出站 URL 安全（SSRF 防护）
+# RSS 拉取与解析（在子进程里）
 # --------------------------------------------------------------------------- #
 
-
-@dataclass(frozen=True)
-class FeedFetchPolicy:
-    allow_private_networks: bool = False
-    allow_http: bool = False
-
-
-def _is_private_address(address: str) -> bool:
-    """判断 IP 字符串是否属于内网 / 环回 / 链路本地 / 保留地址。"""
-    try:
-        ip_obj = ipaddress.ip_address(address)
-    except ValueError:
-        return False
-    return bool(
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_reserved
-        or ip_obj.is_multicast
-        or ip_obj.is_unspecified
-    )
-
-
-def _assert_scheme_allowed(scheme: str, *, allow_http: bool) -> None:
-    normalized = scheme.lower()
-    if normalized == "https":
-        return
-    if normalized == "http" and allow_http:
-        return
-    if normalized == "http":
-        raise ValueError("仅允许 https 订阅地址（可在配置 rss.allow_http 中放行 http）")
-    raise ValueError("URL 必须是有效的 http/https 地址")
-
-
-async def _assert_host_allowed(host: str, *, allow_private_networks: bool) -> None:
-    """校验目标主机不属于内网 / 保留地址（除非配置放行）。"""
-    if allow_private_networks:
-        return
-    if not host:
-        raise ValueError("无法解析目标主机名")
-    stripped_host = host.strip("[]")
-    try:
-        ipaddress.ip_address(stripped_host)
-        addresses = [stripped_host]
-    except ValueError:
-        try:
-            infos = await asyncio.get_running_loop().getaddrinfo(stripped_host, None)
-        except OSError as exc:
-            raise ValueError(f"域名解析失败：{stripped_host}（{exc}）") from exc
-        addresses = [str(info[4][0]) for info in infos]
-    for address in addresses:
-        if _is_private_address(address):
-            raise ValueError(
-                f"目标地址 {stripped_host} 解析到内网/保留地址，已被安全策略拦截"
-                "（可在配置 rss.allow_private_networks 中放行）"
-            )
-
-
-async def validate_outbound_feed_url(url: str, *, policy: FeedFetchPolicy) -> str:
-    """请求前预检 RSS 订阅 URL（scheme、认证信息、主机解析）。"""
-    normalized = url.strip()
-    if not normalized:
-        raise ValueError("URL 不能为空")
-    parsed = urlparse(normalized)
-    if not parsed.scheme or not parsed.netloc:
-        raise ValueError("URL 必须是有效的 http/https 地址")
-
-    _assert_scheme_allowed(parsed.scheme, allow_http=policy.allow_http)
-
-    if parsed.username or parsed.password:
-        raise ValueError("URL 不允许内嵌认证信息")
-
-    hostname = (parsed.hostname or "").strip()
-    if not hostname:
-        raise ValueError("URL 缺少有效的主机名")
-
-    if not policy.allow_private_networks:
-        if hostname.lower() in {"localhost", "localhost.localdomain"}:
-            raise ValueError("不允许访问本地主机")
-        await _assert_host_allowed(hostname, allow_private_networks=False)
-
-    return normalized
-
-
-def build_feed_http_client(*, policy: FeedFetchPolicy, timeout: float) -> httpx.AsyncClient:
-    """构建带 SSRF 防护钩子的 HTTP 客户端（含重定向各跳校验）。"""
-
-    async def ssrf_request_hook(request: httpx.Request) -> None:
-        _assert_scheme_allowed(str(request.url.scheme or ""), allow_http=policy.allow_http)
-        await _assert_host_allowed(
-            str(request.url.host or ""),
-            allow_private_networks=policy.allow_private_networks,
-        )
-
-    return httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=timeout,
-        event_hooks={"request": [ssrf_request_hook]},
-    )
-
-
-# --------------------------------------------------------------------------- #
-# RSS 拉取与解析
-# --------------------------------------------------------------------------- #
+# 拉取子进程（feed_child.py）的上限。实测（2026-12，CPython 3.13，整个子进程）：
+#   20 个常见的源            2 KiB 到 2.8 MiB，0.1 到 0.5 CPU 秒，地址空间峰值 45 到 61 MiB
+#   最大的三个播客源         5.3 / 10.1 / 19.9 MiB，2.0 / 2.4 / 5.4 CPU 秒，87 / 125 / 203 MiB
+#   造的 31 MiB，一整段文字  0.8 CPU 秒，300 MiB
+_CHILD_LIMITS = {
+    # 解压后的字节数：最大的真实源的 1.6 倍
+    "max_bytes": 32 * 1024 * 1024,
+    # 最大的真实源的 5 倍多：慢几倍的机器上仍有余量
+    "cpu_seconds": 30,
+    # 装得下 max_bytes 的正常内容，再留七成
+    "memory_bytes": 512 * 1024 * 1024,
+}
 
 
 @dataclass
@@ -191,155 +92,50 @@ class RssItem:
     feed_url: str
 
 
-def _strip_html(text: str) -> str:
-    if not text:
-        return ""
-    return unescape(_TAG_RE.sub("", text)).strip()
+class FeedError(Exception):
+    """拉取或解析没有成功；文字可以直接给麦麦看。"""
 
 
-def _entry_id(entry: Any, feed_url: str) -> str:
-    for attr in ("id", "guid"):
-        value = getattr(entry, attr, None)
-        if value:
-            return str(value).strip()
-    link = str(getattr(entry, "link", "") or "").strip()
-    if link:
-        return link
-    title = str(getattr(entry, "title", "") or "").strip()
-    published = str(getattr(entry, "published", "") or getattr(entry, "updated", "") or "").strip()
-    digest = hashlib.sha256(f"{feed_url}|{title}|{published}".encode("utf-8")).hexdigest()
-    return f"hash:{digest}"
-
-
-def _entry_published(entry: Any) -> str:
-    if getattr(entry, "published", None):
-        return str(entry.published).strip()
-    if getattr(entry, "updated", None):
-        return str(entry.updated).strip()
-    parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
-    if parsed:
-        try:
-            return f"{parsed.tm_year:04d}-{parsed.tm_mon:02d}-{parsed.tm_mday:02d}"
-        except Exception:
-            pass
-    return ""
-
-
-def _entry_summary(entry: Any) -> str:
-    for attr in ("summary", "description", "content"):
-        value = getattr(entry, attr, None)
-        if not value:
-            continue
-        if isinstance(value, list) and value:
-            value = value[0].get("value", "") if isinstance(value[0], dict) else value[0]
-        text = _strip_html(str(value))
-        if text:
-            return text
-    return ""
-
-
-def _get_feedparser() -> Any:
-    """延迟导入 feedparser，避免插件模块加载阶段因依赖未安装而无法解析配置 Schema。"""
+async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssItem]]:
+    """在子进程里拉取并解析一个源，返回 (feed 标题, 最新的条目)。取消本协程会结束子进程。"""
+    request = {
+        "url": url.strip(),
+        "timeout": cfg.request_timeout_seconds,
+        "allow_http": cfg.allow_http,
+        "allow_private_networks": cfg.allow_private_networks,
+        "max_items": cfg.max_items_per_feed,
+        **_CHILD_LIMITS,
+    }
+    # 一个源从开始到解析完的总时长：下载给单次超时的两倍，解析给它的 CPU 上限
+    wall_seconds = 2 * cfg.request_timeout_seconds + _CHILD_LIMITS["cpu_seconds"]
+    pipe = asyncio.subprocess.PIPE
     try:
-        import feedparser
-    except ImportError as exc:
-        raise ImportError(
-            "缺少依赖 feedparser。请在 _manifest.json 声明后重载/重启 MaiBot 以自动安装，"
-            "或手动执行: pip install 'feedparser>=6.0.0'"
-        ) from exc
-    return feedparser
-
-
-def _items_from_parsed(parsed: Any, feed_url: str, feed_name: str = "") -> tuple[str, list[RssItem]]:
-    resolved_name = (feed_name or getattr(parsed.feed, "title", "") or feed_url).strip()
-    items: list[RssItem] = []
-    for entry in parsed.entries:
-        items.append(
-            RssItem(
-                id=_entry_id(entry, feed_url),
-                title=str(getattr(entry, "title", "") or "（无标题）").strip(),
-                link=str(getattr(entry, "link", "") or "").strip(),
-                summary=_entry_summary(entry),
-                published=_entry_published(entry),
-                feed_name=resolved_name,
-                feed_url=feed_url,
-            )
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(Path(__file__).resolve().with_name("feed_child.py")),
+            json.dumps(sys.path, default=str),
+            stdin=pipe,
+            stdout=pipe,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-    return resolved_name, items
-
-
-def parse_feed_content(content: bytes, feed_url: str, feed_name: str = "") -> list[RssItem]:
-    parsed = _get_feedparser().parse(content)
-    _, items = _items_from_parsed(parsed, feed_url, feed_name)
-    return items
-
-
-def validate_feed_bytes(content: bytes, feed_url: str, feed_name: str = "") -> tuple[str, list[RssItem]]:
-    """校验响应体为可解析的 RSS/Atom，并返回 feed 标题与条目。"""
-    parsed = _get_feedparser().parse(content)
-    has_feed = bool(getattr(parsed, "feed", None) and getattr(parsed.feed, "title", None))
-    has_entries = bool(parsed.entries)
-    if getattr(parsed, "bozo", False) and not has_entries and not has_feed:
-        exc = getattr(parsed, "bozo_exception", None)
-        raise ValueError(f"RSS 解析失败: {exc or '格式无效'}")
-    if not has_feed and not has_entries:
-        raise ValueError("响应内容不是有效的 RSS/Atom feed")
-    return _items_from_parsed(parsed, feed_url, feed_name)
-
-
-async def validate_feed_url(
-    url: str,
-    *,
-    timeout: float = 20.0,
-    feed_name: str = "",
-    client: httpx.AsyncClient | None = None,
-    policy: FeedFetchPolicy | None = None,
-) -> tuple[str, list[RssItem]]:
-    """拉取并校验 RSS URL，返回 (feed 标题, 条目列表)。"""
-    fetch_policy = policy or FeedFetchPolicy()
-    normalized = await validate_outbound_feed_url(url, policy=fetch_policy)
-
-    owns_client = client is None
-    if client is None:
-        client = build_feed_http_client(policy=fetch_policy, timeout=timeout)
+    except OSError as exc:
+        raise FeedError(f"无法启动拉取子进程（{exc}）") from exc
     try:
-        response = await client.get(normalized, timeout=timeout)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "").lower()
-        if content_type and "html" in content_type and "xml" not in content_type and "rss" not in content_type:
-            raise ValueError(f"URL 返回 HTML 而非 RSS/XML（Content-Type: {content_type}）")
-        return await asyncio.to_thread(validate_feed_bytes, response.content, normalized, feed_name)
+        async with asyncio.timeout(wall_seconds):
+            output, _ = await child.communicate(json.dumps(request).encode("ascii"))
+    except TimeoutError:
+        raise FeedError(f"{wall_seconds:g} 秒内没有取回并解析完") from None
     finally:
-        if owns_client:
-            await client.aclose()
-
-
-async def fetch_feed(
-    url: str,
-    *,
-    timeout: float = 20.0,
-    feed_name: str = "",
-    client: httpx.AsyncClient | None = None,
-    policy: FeedFetchPolicy | None = None,
-) -> list[RssItem]:
-    normalized_url = url.strip()
-    if not normalized_url:
-        return []
-
-    fetch_policy = policy or FeedFetchPolicy()
-    normalized_url = await validate_outbound_feed_url(normalized_url, policy=fetch_policy)
-
-    owns_client = client is None
-    if client is None:
-        client = build_feed_http_client(policy=fetch_policy, timeout=timeout)
-
-    try:
-        response = await client.get(normalized_url, timeout=timeout)
-        response.raise_for_status()
-        return await asyncio.to_thread(parse_feed_content, response.content, normalized_url, feed_name)
-    finally:
-        if owns_client:
-            await client.aclose()
+        if child.returncode is None:
+            child.kill()
+            await child.communicate()
+    if child.returncode:
+        raise FeedError(f"拉取子进程中途结束，退出码 {child.returncode}（超过 CPU 时间上限时是 -9）")
+    answer = json.loads(output)
+    if "error" in answer:
+        raise FeedError(answer["error"])
+    return answer["title"], [RssItem(**item) for item in answer["items"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -356,10 +152,8 @@ class _TemplateConfig(Protocol):
 
 
 def _render(template: str, **values: Any) -> str:
-    rendered = template
-    for key, value in values.items():
-        rendered = rendered.replace("{" + key + "}", str(value))
-    return rendered
+    """只替换模板里的占位符。标题、摘要是外来的：逐个 replace 会把它们里面的占位符也展开，层层放大。"""
+    return re.sub(r"\{(\w+)\}", lambda match: str(values.get(match[1], match[0])), template)
 
 
 def _parse_published(value: str) -> datetime | None:
@@ -524,10 +318,6 @@ class FeedState:
         )
 
 
-def _item_to_dict(item: RssItem) -> dict[str, Any]:
-    return asdict(item)
-
-
 def _item_from_dict(data: dict[str, Any]) -> RssItem:
     return RssItem(
         id=str(data.get("id", "")),
@@ -540,17 +330,9 @@ def _item_from_dict(data: dict[str, Any]) -> RssItem:
     )
 
 
-def _prune_seen_ids(seen_ids: list[str], item_ids: set[str], max_seen: int) -> list[str]:
-    """裁剪 seen_ids，优先保留当前缓存条目 ID。"""
-    if max_seen <= 0:
-        return list(dict.fromkeys(seen_ids))
-    ordered = list(dict.fromkeys(seen_ids))
-    if len(ordered) <= max_seen:
-        return ordered
-    priority = [item_id for item_id in ordered if item_id in item_ids]
-    others = [item_id for item_id in ordered if item_id not in item_ids]
-    slots_for_others = max(0, max_seen - len(priority))
-    return priority + others[-slots_for_others:]
+def _named(items: Sequence[RssItem], name: str) -> list[RssItem]:
+    """换上这个聊天给源起的名字；没起名的用源自己的标题。"""
+    return [replace(item, feed_name=name) for item in items] if name else list(items)
 
 
 @dataclass
@@ -683,67 +465,19 @@ class RssState:
     def get_cached_items(self, feed_url: str) -> list[RssItem]:
         return [_item_from_dict(item) for item in self.get_feed_state(feed_url).items]
 
-    def update_feed(
-        self,
-        feed_url: str,
-        fetched_items: list[RssItem],
-        *,
-        max_items: int,
-        max_seen_ids: int = 500,
-    ) -> tuple[list[RssItem], bool]:
+    def update_feed(self, feed_url: str, fetched: list[RssItem], *, max_seen_ids: int) -> list[RssItem]:
+        """记下这次拉到的条目，返回没见过的；第一次只建立基线，返回空。"""
         state = self.get_feed_state(feed_url)
         seen = set(state.seen_ids)
-        trimmed = fetched_items[:max_items] if max_items > 0 else fetched_items
-        state.items = [_item_to_dict(item) for item in trimmed]
+        new_items = [item for item in fetched if item.id not in seen] if state.initialized else []
+        # 按最后一次在源里见到的先后排：超出上限时先忘掉离开得最久的
+        current = {item.id: None for item in fetched}
+        seen_ids = [item_id for item_id in state.seen_ids if item_id not in current] + list(current)
+        state.seen_ids = seen_ids[-max(max_seen_ids, len(current)) :]
+        state.items = [asdict(item) for item in fetched]
         state.last_fetch = datetime.now(timezone.utc).isoformat()
-        item_ids = {item.id for item in trimmed}
-
-        if not state.initialized:
-            for item in trimmed:
-                seen.add(item.id)
-            state.seen_ids = _prune_seen_ids(list(seen), item_ids, max_seen_ids)
-            state.initialized = True
-            self._feeds[feed_url] = state
-            return [], False
-
-        new_items = [item for item in trimmed if item.id not in seen]
-        for item in trimmed:
-            seen.add(item.id)
-        state.seen_ids = _prune_seen_ids(list(seen), item_ids, max_seen_ids)
-        self._feeds[feed_url] = state
-        return new_items, bool(new_items)
-
-    def refresh_cache(
-        self,
-        feed_url: str,
-        fetched_items: list[RssItem],
-        *,
-        max_items: int,
-        max_seen_ids: int = 500,
-    ) -> None:
-        state = self.get_feed_state(feed_url)
-        trimmed = fetched_items[:max_items] if max_items > 0 else fetched_items
-        state.items = [_item_to_dict(item) for item in trimmed]
-        state.last_fetch = datetime.now(timezone.utc).isoformat()
-        seen = set(state.seen_ids)
-        for item in trimmed:
-            seen.add(item.id)
-        item_ids = {item.id for item in trimmed}
-        state.seen_ids = _prune_seen_ids(list(seen), item_ids, max_seen_ids)
-        if trimmed and not state.initialized:
-            state.initialized = True
-        self._feeds[feed_url] = state
-
-    def is_stale(self, feed_url: str, poll_interval_seconds: int) -> bool:
-        state = self.get_feed_state(feed_url)
-        if not state.last_fetch:
-            return True
-        try:
-            last = datetime.fromisoformat(state.last_fetch.replace("Z", "+00:00"))
-        except ValueError:
-            return True
-        age = (datetime.now(timezone.utc) - last.astimezone(timezone.utc)).total_seconds()
-        return age > max(1, poll_interval_seconds)
+        state.initialized = True
+        return new_items
 
 
 # --------------------------------------------------------------------------- #
@@ -1199,17 +933,9 @@ class RssReaderPlugin(MaiBotPlugin):
         self._bot_feeds: BotFeedsStore | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_stop = asyncio.Event()
-        self._fetch_semaphore: asyncio.Semaphore | None = None
 
     def _rss(self) -> EffectiveRssConfig:
         return resolve_effective_rss_config(self.config.rss)
-
-    def _feed_fetch_policy(self) -> FeedFetchPolicy:
-        cfg = self._rss()
-        return FeedFetchPolicy(
-            allow_private_networks=cfg.allow_private_networks,
-            allow_http=cfg.allow_http,
-        )
 
     def normalize_plugin_config(
         self, config_data: Mapping[str, Any] | None
@@ -1228,7 +954,6 @@ class RssReaderPlugin(MaiBotPlugin):
                 self.set_plugin_config(restored)
         self._state = RssState(self._plugin_dir / "rss_state.json")
         self._bot_feeds = BotFeedsStore(self._plugin_dir / "rss_bot_feeds.json")
-        self._fetch_semaphore = asyncio.Semaphore(max(1, self._rss().max_concurrent_fetches))
         self._restart_poll_loop()
         self.ctx.logger.info("麦麦 RSS 阅读器插件已加载")
 
@@ -1239,7 +964,6 @@ class RssReaderPlugin(MaiBotPlugin):
     async def on_config_update(self, scope: str, config_data: dict[str, object], version: str) -> None:
         del config_data, version
         if scope == CONFIG_RELOAD_SCOPE_SELF:
-            self._fetch_semaphore = asyncio.Semaphore(max(1, self._rss().max_concurrent_fetches))
             self._restart_poll_loop()
             self.ctx.logger.info("麦麦 RSS 阅读器配置已更新")
 
@@ -1341,30 +1065,26 @@ class RssReaderPlugin(MaiBotPlugin):
     async def _poll_once(self) -> None:
         if not self._is_enabled() or self._state is None:
             return
-        feed_index = self._collect_feed_index()
-        if not feed_index:
-            return
+        cfg = self._rss()
+        urls = list(self._collect_feed_index())
+        gate = asyncio.Semaphore(cfg.max_concurrent_fetches)
 
-        rss_cfg = self._rss()
-        timeout = rss_cfg.request_timeout_seconds
-        max_items = rss_cfg.max_items_per_feed
+        async def fetch(url: str) -> tuple[str, list[RssItem]]:
+            async with gate:
+                return await fetch_feed(url, cfg)
+
+        results = await asyncio.gather(*(fetch(url) for url in urls), return_exceptions=True)
+
+        # 拉取要花时间，以现在的订阅为准：期间退订的不再要
+        index = self._collect_feed_index()
         new_by_stream: dict[str, list[RssItem]] = {}
-        policy = self._feed_fetch_policy()
-
-        async with build_feed_http_client(policy=policy, timeout=timeout) as client:
-            tasks = [
-                self._fetch_and_diff(
-                    url, bindings, client, timeout=timeout, max_items=max_items, policy=policy
-                )
-                for url, bindings in feed_index.items()
-            ]
-            for result in await asyncio.gather(*tasks, return_exceptions=True):
-                if isinstance(result, Exception):
-                    self.ctx.logger.warning("RSS feed 拉取失败: %s", result)
-                    continue
-                for stream_id, items in result.items():
-                    new_by_stream.setdefault(stream_id, []).extend(items)
-
+        for url, result in zip(urls, results):
+            if isinstance(result, BaseException):
+                self.ctx.logger.warning("拉取 RSS 失败 url=%s: %s", url, result)
+            elif url in index:
+                new_items = self._state.update_feed(url, result[1], max_seen_ids=self._max_seen_ids())
+                for stream_id, name in index[url]:
+                    new_by_stream.setdefault(stream_id, []).extend(_named(new_items, name))
         self._state.save()
 
         notify_tasks = [
@@ -1374,36 +1094,6 @@ class RssReaderPlugin(MaiBotPlugin):
         ]
         if notify_tasks:
             await asyncio.gather(*notify_tasks, return_exceptions=True)
-
-    async def _fetch_and_diff(
-        self,
-        url: str,
-        bindings: list[tuple[str, str]],
-        client: httpx.AsyncClient,
-        *,
-        timeout: float,
-        max_items: int,
-        policy: FeedFetchPolicy,
-    ) -> dict[str, list[RssItem]]:
-        assert self._state is not None
-        feed_name = next((name for _, name in bindings if name), "")
-        semaphore = self._fetch_semaphore or asyncio.Semaphore(1)
-
-        async with semaphore:
-            try:
-                items = await fetch_feed(
-                    url, timeout=timeout, feed_name=feed_name, client=client, policy=policy
-                )
-            except Exception as exc:
-                self.ctx.logger.warning("拉取 RSS 失败 url=%s: %s", url, exc)
-                return {}
-
-        new_items, _ = self._state.update_feed(
-            url, items, max_items=max_items, max_seen_ids=self._max_seen_ids()
-        )
-        if not new_items:
-            return {}
-        return {stream_id: list(new_items) for stream_id, _ in bindings}
 
     async def _notify_stream(self, stream_id: str, new_items: list[RssItem]) -> None:
         if not new_items:
@@ -1435,33 +1125,6 @@ class RssReaderPlugin(MaiBotPlugin):
             },
         )
 
-    async def _refresh_stream_feeds(self, stream_id: str) -> None:
-        if self._state is None:
-            return
-        rss_cfg = self._rss()
-        timeout = rss_cfg.request_timeout_seconds
-        max_items = rss_cfg.max_items_per_feed
-        poll_interval = rss_cfg.poll_interval_seconds
-        policy = self._feed_fetch_policy()
-
-        async with build_feed_http_client(policy=policy, timeout=timeout) as client:
-            for url, name in self._effective_feeds_for_stream(stream_id):
-                if not self._state.is_stale(url, poll_interval):
-                    continue
-                try:
-                    items = await fetch_feed(
-                        url, timeout=timeout, feed_name=name, client=client, policy=policy
-                    )
-                    self._state.refresh_cache(
-                        url,
-                        items,
-                        max_items=max_items,
-                        max_seen_ids=self._max_seen_ids(),
-                    )
-                except Exception as exc:
-                    self.ctx.logger.warning("刷新 RSS 失败 url=%s: %s", url, exc)
-        self._state.save()
-
     def _collect_stream_items(
         self, stream_id: str, *, feed_name_filter: str = ""
     ) -> list[RssItem]:
@@ -1475,10 +1138,10 @@ class RssReaderPlugin(MaiBotPlugin):
                     name_filter in candidate for candidate in candidates if candidate
                 ):
                     continue
-            items.extend(self._state.get_cached_items(url))
+            items.extend(_named(self._state.get_cached_items(url), configured_name))
         return sort_items_by_published(items)
 
-    async def _build_stream_feed_content(
+    def _build_stream_feed_content(
         self,
         stream_id: str,
         *,
@@ -1488,7 +1151,6 @@ class RssReaderPlugin(MaiBotPlugin):
     ) -> str | None:
         if not self._effective_feeds_for_stream(stream_id):
             return None
-        await self._refresh_stream_feeds(stream_id)
         items = self._collect_stream_items(stream_id, feed_name_filter=feed_name_filter)
         keyword_list = parse_keywords(keywords)
         if keyword_list:
@@ -1555,36 +1217,20 @@ class RssReaderPlugin(MaiBotPlugin):
         if self._has_effective_feed_url(stream_id, normalized_url):
             return {"content": f"当前聊天流已订阅该 RSS：{normalized_url}"}
 
-        rss_cfg = self._rss()
-        timeout = rss_cfg.request_timeout_seconds
-        policy = self._feed_fetch_policy()
         try:
-            resolved_name, items = await validate_feed_url(
-                normalized_url, timeout=timeout, feed_name=name.strip(), policy=policy
-            )
-        except httpx.HTTPStatusError as exc:
-            return {"content": f"无法拉取 RSS（HTTP {exc.response.status_code}）：{normalized_url}"}
-        except httpx.RequestError as exc:
-            return {"content": f"无法访问 RSS 地址：{exc}"}
-        except ValueError as exc:
-            return {"content": str(exc)}
-        except Exception as exc:
-            self.ctx.logger.warning("校验 RSS URL 失败 url=%s: %s", normalized_url, exc)
-            return {"content": f"校验 RSS 失败：{exc}"}
+            title, items = await fetch_feed(normalized_url, self._rss())
+        except FeedError as exc:
+            return {"content": f"无法添加 RSS：{exc}（{normalized_url}）"}
 
-        display_name = name.strip() or resolved_name or normalized_url
+        display_name = name.strip() or title
+        # 别的聊天已在轮询的源不动它的已见列表：上次轮询之后的新条目还没有投给它们
+        polled = normalized_url in self._collect_feed_index()
         if not self._bot_feeds.add_feed(stream_id, normalized_url, display_name):
             return {"content": f"当前聊天流已订阅该 RSS：{normalized_url}"}
         self._bot_feeds.save()
-
-        max_items = rss_cfg.max_items_per_feed
-        self._state.update_feed(
-            normalized_url,
-            items,
-            max_items=max_items,
-            max_seen_ids=self._max_seen_ids(),
-        )
-        self._state.save()
+        if not polled:
+            self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())
+            self._state.save()
 
         return {"content": f"已为当前聊天流添加 RSS：{display_name}（{normalized_url}）"}
 
@@ -1613,7 +1259,7 @@ class RssReaderPlugin(MaiBotPlugin):
         self, feed_name: str = "", keywords: str = "", **kwargs: Any
     ) -> dict[str, Any]:
         stream_id = str(kwargs.get("stream_id") or "").strip()
-        content = await self._build_stream_feed_content(
+        content = self._build_stream_feed_content(
             stream_id, feed_name_filter=feed_name, keywords=keywords, for_bot=True
         )
         if content is None:
@@ -1642,7 +1288,7 @@ class RssReaderPlugin(MaiBotPlugin):
         stream_id = str(kwargs.get("stream_id") or "").strip()
         if not self._effective_feeds_for_stream(stream_id):
             return False, "", 0
-        content = await self._build_stream_feed_content(stream_id)
+        content = self._build_stream_feed_content(stream_id)
         if not content:
             return False, "", 0
         await self.ctx.send.text(content, stream_id)

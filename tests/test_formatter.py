@@ -47,3 +47,17 @@ def test_render_does_not_use_format_braces_in_content():
     )
     items = [RssItem("1", "含{花括号}标题", "", "", "", "", "")]
     assert format_items(items, tpl) == "含{花括号}标题"
+
+
+def test_placeholders_inside_a_feeds_own_text_stay_as_they_are():
+    """标题、链接、摘要都是源的主人写的：逐层展开的话，一个条目就能变成几 GB。"""
+    tpl = TemplateValues(
+        item_template="{title}|{link}|{unknown}",
+        item_separator="",
+        context_preamble_template="",
+        context_visible_text_template="",
+        proactive_intent_template="{feed_names}",
+    )
+    items = [RssItem("1", "{link}{link}", "{summary}" * 3, "S", "", "", "")]
+    assert format_items(items, tpl) == "{link}{link}|{summary}{summary}{summary}|{unknown}"
+    assert render_proactive_intent(tpl, count=1, feed_names="{stream_id}", stream_id="s") == "{stream_id}"
