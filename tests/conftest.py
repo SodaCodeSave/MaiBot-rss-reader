@@ -96,7 +96,8 @@ class FakeHost:
     def __init__(self) -> None:
         self.appended: list[tuple[str, str]] = []
         self.triggered: list[str] = []
-        self.append_errors: dict[str, str | Exception] = {}
+        # 一个回答，或一串：每次注入用掉一个，用完之后成功
+        self.append_errors: dict[str, str | Exception | list[str | Exception]] = {}
         self.trigger_error = ""
 
     async def rpc(self, method: str, plugin_id: str = "", payload: Any = None, **_: Any) -> Any:
@@ -107,6 +108,8 @@ class FakeHost:
         stream_id = args["stream_id"]
         if payload["capability"] == "maisaka.context.append":
             error = self.append_errors.get(stream_id)
+            if isinstance(error, list):
+                error = error.pop(0) if error else ""
             if isinstance(error, Exception):
                 raise error
             if error:

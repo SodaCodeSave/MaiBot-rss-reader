@@ -1,6 +1,7 @@
 """轮询、投递与订阅管理：真的插件与子进程，本机上的假源，按宿主真实形状回答的假宿主。"""
 
 import asyncio
+import re
 import threading
 import time
 
@@ -125,7 +126,7 @@ def test_an_answer_that_is_no_feed_leaves_everything_as_it_was(tmp_path, server)
 
 
 def test_a_long_backlog_comes_in_portions_and_whole(tmp_path, server):
-    """两个源一次来 80 条：分三轮送完，等得久的在前，一条不少一条不多。"""
+    """两个源一次来 80 条：同一轮里分三次送完，等得久的在前，一条不少一条不多。"""
     urls = [server.url("/one"), server.url("/two")]
     dated = [item(n, f"{n % 28 + 1:02d} Jan {2000 + n} 00:00:00 GMT") for n in range(90)]
 
@@ -135,14 +136,87 @@ def test_a_long_backlog_comes_in_portions_and_whole(tmp_path, server):
         server.pages.update({"/one": rss(dated[0]), "/two": rss(dated[1])})
         await plugin._poll_once()
         server.pages.update({"/one": rss(*dated[10:50]), "/two": rss(*dated[50:90])})
-        portions = []
-        for _ in range(4):
-            await plugin._poll_once()
-            portions.append(bench.host.texts(CHAT_A).count("### ") - sum(portions))
-        assert portions == [30, 30, 20, 0]
+        await plugin._poll_once()
+        assert [text.count("### ") for _, text in bench.host.appended] == [30, 30, 20]
+        assert bench.host.triggered == [CHAT_A]
+        await plugin._poll_once()
+        assert len(bench.host.appended) == 3
         assert sorted(line for _, text in bench.host.appended for line in text.splitlines() if "### " in line) == sorted(
             f"### 条目{n}" for n in range(10, 90)
         )
+
+    asyncio.run(main())
+
+
+def _delivered(bench: Bench) -> list[tuple[str, str, str]]:
+    """聊天收到的 ``条目<源>-<第几轮>-<第几条>``，按收到的先后。"""
+    return re.findall(r"### 条目(\w)-(\d+)-(\d+)", bench.host.texts(CHAT_A))
+
+
+def test_nothing_is_pushed_out_when_more_is_new_than_one_append_holds(tmp_path, server):
+    """三个源每两轮之间各换一批 30 条。0.5.0 每轮只送 30 条，后来的把等着的挤掉了：180、0、0。"""
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url(f"/{name}")) for name in "ABC"])
+        plugin = await bench.start()
+        for turn in range(7):
+            for name in "ABC":
+                server.pages[f"/{name}"] = rss(*(item(f"{name}-{turn}-{n}") for n in range(30 if turn else 1)))
+            await plugin._poll_once()
+        got = _delivered(bench)
+        assert len(got) == len(set(got)) == 540
+        assert got == sorted(got, key=lambda entry: (int(entry[1]), entry[0]))  # 先来的先到
+        assert len(bench.host.appended) == 18 and bench.host.triggered == [CHAT_A] * 6
+
+    asyncio.run(main())
+
+
+def test_an_append_that_fails_in_the_middle_keeps_the_rest(tmp_path, server, caplog):
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url(f"/{name}")) for name in "ABC"])
+        plugin = await bench.start()
+        for name in "ABC":
+            server.pages[f"/{name}"] = rss(item(f"{name}-0-0"))
+        await plugin._poll_once()
+        for name in "ABC":
+            server.pages[f"/{name}"] = rss(*(item(f"{name}-1-{n}") for n in range(30)))
+        bench.host.append_errors[CHAT_A] = ["", PAUSED]
+        await plugin._poll_once()
+        # 第二份没进去就停下，不再试第三份；到了的那份触发一次
+        assert [entry[0] for entry in _delivered(bench)] == ["A"] * 30
+        assert len(bench.host.triggered) == 1 and caplog.text.count("下一轮再试") == 1
+
+        plugin = await bench.start()  # 送到的那份已经记在盘上
+        await plugin._poll_once()
+        got = _delivered(bench)
+        assert len(got) == len(set(got)) == 90
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("template", "appends"),
+    [("", 3), ("### {title} {summary}" + "{summary}" * 100, 30)],
+    ids=["long items", "one item over the limit"],
+)
+def test_an_append_is_limited_by_its_size_too(tmp_path, server, template, appends):
+    """每一项都顶到截断长度的条目，三十条有九万多字；单独一条就超限的照样送。"""
+    long = "".join(
+        f"<item><guid>{n}</guid><title>{'题' * 400}</title><link>https://example.com/{'x' * 2100}</link>"
+        f"<description>{'摘' * 600}</description></item>"
+        for n in range(30)
+    )
+    server.pages["/feed"] = rss()
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/feed"))], item_template=template)
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages["/feed"] = rss(long)
+        await plugin._poll_once()
+        assert len(bench.host.appended) == appends and plugin._state.pending(CHAT_A) == []
+        if not template:  # 引导语不算在内，不到 200 字
+            assert all(len(text) < 40_200 for _, text in bench.host.appended)
 
     asyncio.run(main())
 

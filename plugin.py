@@ -62,9 +62,10 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_CONCURRENT_FETCHES = 5
 DEFAULT_MAX_ITEMS_PER_FEED = 30
 DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
-# 一次注入最多几条，剩下的下一轮再来：实测每条连标题、链接、摘要 0.3 到 1.3 KB，三十条最多约 40 KB。
-# 停机一夜后几十个源一起补上时，不至于一条消息就占满聊天的上下文
+# 一次注入的上限；等着的更多就在同一轮里接着分几次送完。实测每条连标题、链接、摘要 0.3 到 1.3 KB，
+# 三十条普通条目不超过约 40,000 字；每一项都顶到截断长度时三十条是九万多字，所以字数也要限
 MAX_ITEMS_PER_APPEND = 30
+MAX_CHARS_PER_APPEND = 40_000
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
 # 模板里的示例聊天流。很多人原样留着（订阅由麦麦自己加），宿主里没有这样的聊天：不为它们拉取，
@@ -243,6 +244,18 @@ def format_items(
     if max_items is not None and max_items > 0:
         sorted_items = sorted_items[:max_items]
     return templates.item_separator.join(format_item(item, templates) for item in sorted_items)
+
+
+def _next_portion(items: Sequence[RssItem], templates: _TemplateConfig) -> list[RssItem]:
+    """下一次注入带哪些：从队首起，条数与字数都不超过一次注入的上限，至少一条。"""
+    portion: list[RssItem] = []
+    size = 0
+    for item in items[:MAX_ITEMS_PER_APPEND]:
+        size += len(format_item(item, templates)) + len(templates.item_separator)
+        if portion and size > MAX_CHARS_PER_APPEND:
+            break
+        portion.append(item)
+    return portion
 
 
 def render_preamble(
@@ -1175,40 +1188,49 @@ class RssReaderPlugin(MaiBotPlugin):
                 self.ctx.logger.error("RSS 投递异常", exc_info=error)
 
     async def _deliver(self, stream_id: str) -> None:
-        """把等着的条目送进一个聊天，等得最久的在前。送不进去的留着，下一轮再来。
+        """把等着的条目全部送进一个聊天，等得最久的在前，一次装不下的分几次注入，最后触发一次主动处理。
 
-        宿主没有回答（超时、断线）的也算没送到：宁可再来一遍，也不丢。
+        送到一份记一份；有一份没送到就停下，它和后面的留着下一轮再来。宿主没有回答（超时、断线）的也算
+        没送到：宁可再来一遍，也不丢。
         """
         assert self._state is not None
-        items = self._state.pending(stream_id)[:MAX_ITEMS_PER_APPEND]
-        if not items:
-            return
         rss_cfg = self._rss()
-        feeds = sorted({item.feed_name for item in items})
-        values = {"count": len(items), "feed_names": ", ".join(feeds), "stream_id": stream_id}
 
-        error = await _host_error(
-            self.ctx.maisaka.context.append(
-                stream_id=stream_id,
-                segments=[
-                    {"type": "text", "content": render_preamble(rss_cfg, **values) + format_items(items, rss_cfg)}
-                ],
-                visible_text=render_visible_text(rss_cfg, **values),
-                source_kind="plugin:rss-reader",
+        def describe(items: list[RssItem]) -> dict[str, Any]:
+            feeds = sorted({item.feed_name for item in items})
+            return {"count": len(items), "feed_names": ", ".join(feeds), "stream_id": stream_id}
+
+        sent: list[RssItem] = []
+        while portion := _next_portion(self._state.pending(stream_id), rss_cfg):
+            values = describe(portion)
+            content = render_preamble(rss_cfg, **values) + format_items(portion, rss_cfg)
+            error = await _host_error(
+                self.ctx.maisaka.context.append(
+                    stream_id=stream_id,
+                    segments=[{"type": "text", "content": content}],
+                    visible_text=render_visible_text(rss_cfg, **values),
+                    source_kind="plugin:rss-reader",
+                )
             )
-        )
-        if error:
-            self.ctx.logger.warning("RSS 新内容没有送进聊天 %s，下一轮再试: %s", stream_id, error)
+            if error:
+                self.ctx.logger.warning("RSS 新内容没有送进聊天 %s，下一轮再试: %s", stream_id, error)
+                break
+            self._state.settle(stream_id, portion)
+            self._state.save()
+            sent += portion
+        if not sent:
             return
-        self._state.settle(stream_id, items)
-        self._state.save()
 
         error = await _host_error(
             self.ctx.maisaka.proactive.trigger(
                 stream_id=stream_id,
-                intent=render_proactive_intent(rss_cfg, **values),
+                intent=render_proactive_intent(rss_cfg, **describe(sent)),
                 reason="rss_new_items",
-                metadata={"count": len(items), "feeds": feeds, "plugin": "rss-reader"},
+                metadata={
+                    "count": len(sent),
+                    "feeds": sorted({item.feed_name for item in sent}),
+                    "plugin": "rss-reader",
+                },
             )
         )
         if error:
