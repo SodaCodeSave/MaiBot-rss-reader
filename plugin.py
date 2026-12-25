@@ -501,6 +501,10 @@ class RssState:
         """没有聊天再订阅它：以后重新添加时从新的基线开始。"""
         self._feeds.pop(feed_url, None)
 
+    def waiting_streams(self) -> list[str]:
+        """还有条目等着的聊天。"""
+        return list(self._pending)
+
     def pending(self, stream_id: str) -> list[RssItem]:
         return list(self._pending.get(stream_id, []))
 
@@ -1147,7 +1151,8 @@ class RssReaderPlugin(MaiBotPlugin):
             return
         cfg = self._rss()
         urls = list(self._collect_feed_index())
-        if not urls:
+        # 一个订阅都没有了、却还有聊天等着东西时也要走完：那些要在投递时清掉
+        if not urls and not self._state.waiting_streams():
             return
         gate = asyncio.Semaphore(cfg.max_concurrent_fetches)
 
@@ -1169,8 +1174,8 @@ class RssReaderPlugin(MaiBotPlugin):
                     self._state.queue(stream_id, _named(new_items, name), max_per_feed=cfg.max_items_per_feed)
         self._state.save()
 
-        streams = {stream_id for bindings in index.values() for stream_id, _ in bindings}
-        for error in await asyncio.gather(*map(self._deliver, streams), return_exceptions=True):
+        # 按“谁还有东西等着”投递，订阅一个不剩的聊天也在内
+        for error in await asyncio.gather(*map(self._deliver, self._state.waiting_streams()), return_exceptions=True):
             if isinstance(error, BaseException):
                 self.ctx.logger.error("RSS 投递异常", exc_info=error)
 
@@ -1188,7 +1193,15 @@ class RssReaderPlugin(MaiBotPlugin):
             return {"count": len(items), "feed_names": ", ".join(feeds), "stream_id": stream_id}
 
         sent: list[RssItem] = []
-        while portion := _next_portion(self._state.pending(stream_id), rss_cfg):
+        while True:
+            # 聊天已经不订阅的源（取消了，或从配置里拿掉了）不再送。每一份之前都看：送的途中也可能取消
+            feeds = {url for url, _ in self._effective_feeds_for_stream(stream_id)}
+            if gone := [item for item in self._state.pending(stream_id) if item.feed_url not in feeds]:
+                self._state.settle(stream_id, gone)
+                self._state.save()
+            portion = _next_portion(self._state.pending(stream_id), rss_cfg)
+            if not portion:
+                break
             values = describe(portion)
             content = render_preamble(rss_cfg, **values) + format_items(portion, rss_cfg)
             error = await _host_error(
@@ -1374,12 +1387,9 @@ class RssReaderPlugin(MaiBotPlugin):
         [(url, name)] = found
         self._bot_feeds.remove_feed(stream_id, url)
         self._bot_feeds.save()
-        if not self._has_effective_feed_url(stream_id, url):
-            waiting = self._state.pending(stream_id)
-            self._state.settle(stream_id, [item for item in waiting if item.feed_url == url])
         if url not in self._collect_feed_index():
             self._state.forget_feed(url)
-        self._state.save()
+            self._state.save()
         still = "，但配置文件里也有这个源，仍会继续推送" if self._has_effective_feed_url(stream_id, url) else ""
         return {"content": f"已取消当前聊天流的 RSS 订阅：{name or url}（{url}）{still}"}
 

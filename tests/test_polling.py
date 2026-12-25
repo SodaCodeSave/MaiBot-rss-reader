@@ -236,6 +236,41 @@ def test_dates_written_with_slashes_still_order_two_feeds(tmp_path, server):
     asyncio.run(main())
 
 
+def test_what_waits_of_a_feed_taken_out_of_the_config_is_not_sent(tmp_path, server):
+    """聊天 A 两个源拿掉一个，聊天 B 唯一的源拿掉；最后一个订阅都不剩。"""
+    server.pages.update({"/x": rss(item("x0")), "/y": rss(item("y0"))})
+    x, y = server.url("/x"), server.url("/y")
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, x), (CHAT_B, x), (CHAT_A, y)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        bench.host.append_errors = {CHAT_A: PAUSED, CHAT_B: PAUSED}
+        server.pages.update({"/x": rss(item("x1"), item("x0")), "/y": rss(item("y1"), item("y0"))})
+        await plugin._poll_once()
+        everything = dict(bench.config["rss"])
+
+        def configure(*feeds):
+            bench.config["rss"] = {**everything, "feeds": [{"stream_id": chat, "url": url} for chat, url in feeds]}
+            plugin.set_plugin_config(bench.config)
+
+        configure((CHAT_A, y))
+        bench.host.append_errors = {CHAT_A: PAUSED}
+        await plugin._poll_once()
+        assert plugin._state.pending(CHAT_B) == [] and len(plugin._state.pending(CHAT_A)) == 1
+
+        configure()  # 一个订阅都没有了
+        plugin = await bench.start()
+        await plugin._poll_once()
+        configure((CHAT_A, x), (CHAT_B, x), (CHAT_A, y))  # 再加回来也不翻旧账
+        bench.host.append_errors = {}
+        plugin = await bench.start()
+        await plugin._poll_once()
+        assert bench.host.appended == []
+
+    asyncio.run(main())
+
+
 def test_what_waits_is_bounded_and_a_flooding_feed_displaces_no_other(tmp_path, server, feed):
     async def main():
         bench = Bench(tmp_path, [(CHAT_A, server.url("/flood")), (CHAT_A, feed)], max_items_per_feed=5)
@@ -404,6 +439,34 @@ def test_the_exact_address_always_removes_its_own_feed(tmp_path, server, names):
         for url, left in ((urls[0], urls[1:]), (urls[1], [])):
             assert "已取消" in (await plugin.handle_remove_rss_feed(f" {url} ", stream_id=CHAT_A))["content"]
             assert [address for address, _ in plugin._feeds_from_bot(CHAT_A)] == left
+
+    asyncio.run(main())
+
+
+def test_a_feed_removed_while_a_delivery_is_under_way_stops_there(tmp_path, server):
+    """两份要送：第一份在路上时取消那个源，第二份就不送了。"""
+    server.pages.update({"/one": rss(item("a0")), "/two": rss(item("b0"))})
+    one, two = server.url("/one"), server.url("/two")
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        plugin = await bench.start()
+        for url in (one, two):
+            await plugin.handle_add_rss_feed(url, stream_id=CHAT_A)
+        rpc = bench.host.rpc
+
+        async def remove_meanwhile(method, plugin_id="", payload=None, **kwargs):
+            if payload["capability"] == "maisaka.context.append" and not bench.host.appended:
+                await plugin.handle_remove_rss_feed(two, stream_id=CHAT_A)
+            return await rpc(method, plugin_id, payload, **kwargs)
+
+        bench.host.rpc = remove_meanwhile
+        plugin = await bench.start()
+        server.pages["/one"] = rss(*(item(f"a{n}") for n in range(1, 31)))
+        server.pages["/two"] = rss(item("b1"), item("b0"))
+        await plugin._poll_once()
+        assert len(bench.host.appended) == 1 and "条目b1" not in bench.host.texts(CHAT_A)
+        assert plugin._state.pending(CHAT_A) == []
 
     asyncio.run(main())
 
