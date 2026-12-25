@@ -175,6 +175,9 @@ def test_the_moment_of_each_way_of_writing_a_date():
     """0.4.3 按文字排 RSS 2.0 的日期，也就是按星期几的名字；feedparser 把斜线等写法只读出年份。"""
     newest_first = [
         ("2026/12/25 10:00:00 +0800", "2026-12-25 02:00:00"),
+        # 不写时区的当作 UTC；这两种 feedparser 都不认
+        ("Fri, 25 Dec 2026 01:30:00", "2026-12-25 01:30:00"),
+        ("Dec 25, 2026 01:00:00", "2026-12-25 01:00:00"),
         ("Fri, 25 Dec 2026 00:00:00 GMT", "2026-12-25 00:00:00"),
         ("2026-12-25T07:30:00+08:00", "2026-12-24 23:30:00"),
         ("Thu, 24 Dec 2026 15:00:00 -0800", "2026-12-24 23:00:00"),
@@ -190,7 +193,7 @@ def test_the_moment_of_each_way_of_writing_a_date():
         ("0001-01-01T00:00:00+14:00", None),
         ("Fri, 25 Dec 2026 00:00:00 +" + "9" * 30, None),
     ]
-    shuffled = newest_first[4:9] + newest_first[:4] + newest_first[9:]
+    shuffled = newest_first[6:11] + newest_first[:6] + newest_first[11:]
     feed = rss(*(item(newest_first.index(entry), entry[0]) for entry in shuffled))
     parsed = feed_child.parse(feed, FEED, max_items=30)["items"]
     assert [entry["id"] for entry in parsed] == [f"id-{n}" for n in range(len(newest_first))]

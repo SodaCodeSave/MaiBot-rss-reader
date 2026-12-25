@@ -20,6 +20,7 @@ import re
 import signal
 import socket
 import sys
+from email.utils import parsedate_to_datetime
 from html import unescape
 from io import BytesIO
 from typing import Any
@@ -239,11 +240,10 @@ def _entry_date(entry: Any) -> str:
 def _entry_moment(entry: Any) -> int | None:
     """条目的时刻（UTC 时间戳），读不出来是 None。先后只按它排，插件不再自己读日期文字。"""
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
-    if not parsed:
-        return None
     try:
-        return calendar.timegm(parsed)
-    except (ValueError, OverflowError):  # 0000-00-00 之类：feedparser 照样给出公元 0 年
+        # RSS 2.0 的日期没写时区，或者月份写在前面，feedparser 就不认；标准库认，没写时区的当作 UTC
+        return calendar.timegm(parsed or parsedate_to_datetime(_entry_date(entry)).utctimetuple())
+    except (ValueError, OverflowError):  # 不是日期；或者 0000-00-00 之类：feedparser 照样给出公元 0 年
         return None
 
 
