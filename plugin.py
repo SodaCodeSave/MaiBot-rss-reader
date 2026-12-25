@@ -1356,8 +1356,12 @@ class RssReaderPlugin(MaiBotPlugin):
             return {"content": "插件尚未完成加载，请稍后重试。"}
 
         def matching(feeds: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            # 地址一字不差的就是它；没有这样的，才不看大小写与空白地比地址和名称。否则只差大小写的两个
+            # 地址、或名称恰好是对方地址的两个源，永远删不掉
             wanted = _comparable(feed)
-            return [entry for entry in feeds if wanted in map(_comparable, entry)]
+            return [entry for entry in feeds if entry[0] == feed.strip()] or [
+                entry for entry in feeds if wanted in map(_comparable, entry)
+            ]
 
         own = self._feeds_from_bot(stream_id)
         found = matching(own)

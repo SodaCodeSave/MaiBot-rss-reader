@@ -391,6 +391,23 @@ def test_two_feeds_with_one_name_are_told_apart_by_address(tmp_path, server):
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("names", [("Same", "Same"), ("{1}", "{0}")], ids=["case of the address", "each other's address"])
+def test_the_exact_address_always_removes_its_own_feed(tmp_path, server, names):
+    """两个只差大小写的地址（同名），或两个拿对方地址当名称的源。"""
+    urls = [server.url("/feed"), server.url("/Feed")]
+    server.pages.update({"/feed": rss(item(1)), "/Feed": rss(item(1))})
+
+    async def main():
+        plugin = await Bench(tmp_path, []).start()
+        for url, name in zip(urls, names):
+            await plugin.handle_add_rss_feed(url, name=name.format(*urls), stream_id=CHAT_A)
+        for url, left in ((urls[0], urls[1:]), (urls[1], [])):
+            assert "已取消" in (await plugin.handle_remove_rss_feed(f" {url} ", stream_id=CHAT_A))["content"]
+            assert [address for address, _ in plugin._feeds_from_bot(CHAT_A)] == left
+
+    asyncio.run(main())
+
+
 def test_a_feed_removed_while_it_is_being_fetched_stays_removed(tmp_path, server):
     url = server.url("/slow")
 
