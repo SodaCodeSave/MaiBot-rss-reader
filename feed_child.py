@@ -142,7 +142,8 @@ class _GuardedTransport(httpx.BaseTransport):
         # 逐个地址尝试（没有 happy eyeballs），IPv4 在前：常见故障是 IPv6 路由丢包，
         # 先试它会每个请求都等满连接超时；没有路由的地址族则立即失败，不耽误下一个
         addresses.sort(key=lambda address: ":" in address)
-        for index, address in enumerate(addresses, start=1):
+        first: Exception | None = None
+        for address in addresses:
             pinned = httpx.Request(
                 request.method,
                 request.url.copy_with(host=address),
@@ -152,10 +153,10 @@ class _GuardedTransport(httpx.BaseTransport):
             )
             try:
                 return transport.handle_request(pinned)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                if index == len(addresses):
-                    raise
-        raise Refused(f"域名解析失败：{host}")
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                first = first or exc
+        # 报第一个的原因：排在后面的多半是没有路由的 IPv6，它的“网络不可达”会盖住真正的原因
+        raise first or Refused(f"域名解析失败：{host}")
 
     def close(self) -> None:
         for transport in self._transports.values():

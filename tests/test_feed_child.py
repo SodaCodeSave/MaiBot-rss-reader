@@ -64,6 +64,19 @@ def test_the_checked_address_is_the_one_connected_to(monkeypatch):
     assert connected == [("8.8.8.8", "rebind.example", "rebind.example")]
 
 
+def test_the_first_connection_error_is_the_one_reported(monkeypatch):
+    """IPv4 排在前面：后面没有路由的 IPv6 地址报的“网络不可达”不能盖住它的原因。"""
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in ("2606:4700::1", "8.8.8.8")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: found)
+
+    def handle(self, request):
+        raise httpx.ConnectError(f"连不上 {request.url.host}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    with pytest.raises(httpx.ConnectError, match="连不上 8.8.8.8"):
+        _download(FEED)
+
+
 def test_a_redirect_to_an_internal_address_is_refused(monkeypatch):
     _resolver(monkeypatch, {"feed.example": ["8.8.8.8"], "inside.example": ["127.0.0.1"]})
     connected = []

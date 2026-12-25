@@ -337,6 +337,14 @@ def _load_data(path: Path, parse: Callable[[dict[str, Any]], _Data]) -> _Data | 
         return None
 
 
+def _is_object(value: Any, file_name: str) -> bool:
+    """数据文件被手工改过时，该是对象的一项可能不是：只跳过这一项并记一行，其余照读。"""
+    if isinstance(value, dict):
+        return True
+    _logger.warning("%s 里有一项不是对象，已跳过", file_name)
+    return False
+
+
 def _write_file(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f"{path.name}.tmp")
@@ -374,7 +382,7 @@ class FeedState:
     def from_dict(cls, data: dict[str, Any]) -> FeedState:
         return cls(
             seen_ids=[_short_id(str(x)) for x in data.get("seen_ids", [])],
-            items=list(data.get("items", [])),
+            items=[item for item in data.get("items", []) if _is_object(item, "rss_state.json")],
             last_fetch=str(data.get("last_fetch", "") or ""),
             initialized=bool(data.get("initialized", False)),
         )
@@ -430,9 +438,15 @@ class BotFeedsStore:
 
     @staticmethod
     def _parse(raw: dict[str, Any]) -> dict[str, list[BotFeedEntry]]:
+        name = "rss_bot_feeds.json"
         return {
-            stream_id: [BotFeedEntry.from_dict(entry) for entry in payload["feeds"] if entry.get("url")]
+            stream_id: [
+                BotFeedEntry.from_dict(entry)
+                for entry in payload["feeds"]
+                if _is_object(entry, name) and entry.get("url")
+            ]
             for stream_id, payload in raw["streams"].items()
+            if _is_object(payload, name)
         }
 
     def save(self) -> None:
@@ -489,10 +503,11 @@ class RssState:
 
     @staticmethod
     def _parse(raw: dict[str, Any]) -> tuple[dict[str, FeedState], dict[str, list[RssItem]]]:
+        name = "rss_state.json"
         return (
-            {url: FeedState.from_dict(state) for url, state in raw["feeds"].items()},
+            {url: FeedState.from_dict(state) for url, state in raw["feeds"].items() if _is_object(state, name)},
             {
-                stream_id: [_item_from_dict(item) for item in items]
+                stream_id: [_item_from_dict(item) for item in items if _is_object(item, name)]
                 for stream_id, items in raw.get("pending", {}).items()
             },
         )
@@ -1068,6 +1083,9 @@ class RssReaderPlugin(MaiBotPlugin):
             # 两个目录可以在不同的挂载上，不能直接改名；先写成别的名字，中断时不留下半个文件
             temp_path = path.with_name(f"{name}.tmp")
             shutil.copyfile(old, temp_path)
+            # 原件马上要删：复制出来的先落盘，断电才不会两头落空
+            with temp_path.open("rb+") as file:
+                os.fsync(file.fileno())
             os.replace(temp_path, path)
             old.unlink()
             self.ctx.logger.info("已把 %s 从插件目录搬到 %s", name, path)
@@ -1369,7 +1387,11 @@ class RssReaderPlugin(MaiBotPlugin):
         polled = normalized_url in self._collect_feed_index()
         if not self._bot_feeds.add_feed(stream_id, normalized_url, display_name):
             return {"content": f"当前聊天流已订阅该 RSS：{normalized_url}"}
-        self._bot_feeds.save()
+        try:
+            self._bot_feeds.save()
+        except OSError as exc:
+            self._bot_feeds.remove_feed(stream_id, normalized_url)
+            return {"content": f"无法添加 RSS：订阅没能写盘（{exc}）"}
         if not polled:
             self._state.forget_feed(normalized_url)
             self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())

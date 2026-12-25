@@ -1,6 +1,7 @@
 """轮询、投递与订阅管理：真的插件与子进程，本机上的假源，按宿主真实形状回答的假宿主。"""
 
 import asyncio
+import os
 import re
 import threading
 import time
@@ -526,6 +527,23 @@ def test_adding_a_feed_gives_up_before_the_host_does(tmp_path, server, monkeypat
 
     asyncio.run(main())
     assert gone.wait(5)  # 子进程也结束了
+
+
+def test_a_feed_that_could_not_be_saved_is_not_subscribed(tmp_path, server, feed, monkeypatch):
+    real = os.fsync
+
+    def full_disk(fd):
+        raise OSError(28, "No space left on device")
+
+    async def main():
+        plugin = await Bench(tmp_path, []).start()
+        monkeypatch.setattr(os, "fsync", full_disk)
+        answer = (await plugin.handle_add_rss_feed(feed, stream_id=CHAT_A))["content"]
+        assert "没能写盘" in answer and plugin._feeds_from_bot(CHAT_A) == []
+        monkeypatch.setattr(os, "fsync", real)
+        assert "已为当前聊天流添加" in (await plugin.handle_add_rss_feed(feed, stream_id=CHAT_A))["content"]
+
+    asyncio.run(main())
 
 
 def test_a_feed_the_bot_added_can_be_removed(tmp_path, server, feed):

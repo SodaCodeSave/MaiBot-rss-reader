@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import CHAT_A, Bench, item, rss
+from conftest import CHAT_A, CHAT_B, Bench, item, rss
 from plugin import RssItem, RssState
 
 STATE, BOT_FEEDS = "rss_state.json", "rss_bot_feeds.json"
@@ -125,6 +125,51 @@ def test_a_move_that_was_interrupted_is_done_again(tmp_path, monkeypatch):
         monkeypatch.setattr(shutil, "copyfile", real)
         plugin = await bench.start()
         assert plugin._feeds_from_bot(CHAT_A) == [("https://old.example/feed", "旧名字")]
+
+    asyncio.run(main())
+
+
+def test_the_moved_file_is_on_disk_before_the_original_goes(tmp_path, monkeypatch):
+    async def main():
+        bench = Bench(tmp_path, [])
+        _files_of_0_4_3(bench.code, "https://old.example/feed")
+        real = os.fsync
+        synced = {}  # 文件的 inode → 它落盘时插件目录里还有什么
+
+        def fsync(fd):
+            synced[os.fstat(fd).st_ino] = [path.name for path in bench.code.iterdir()]
+            real(fd)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        await bench.start()
+        for name in (STATE, BOT_FEEDS):
+            assert name in synced[(bench.data / name).stat().st_ino]
+
+    asyncio.run(main())
+
+
+def test_an_odd_entry_in_a_hand_edited_file_costs_only_itself(tmp_path, server, caplog):
+    """该是对象的地方写成了字符串、数字或 null：其余的订阅、已见列表与等着的条目照读。"""
+    url = server.url("/feed")
+    server.pages["/feed"] = rss(item(2), item(1))
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        bench.data.mkdir()
+        feed = {"url": url, "name": "源", "added_at": ""}
+        waiting = {"id": "id-0", "title": "条目0", "feed_name": "源", "feed_url": url}
+        seen = {"seen_ids": ["id-1"], "items": [None, "手写的"], "initialized": True}
+        state = {"feeds": {url: seen, "https://typed.example/": "手写的"}, "pending": {CHAT_A: [7, waiting]}}
+        streams = {CHAT_A: {"feeds": ["https://typed.example/", feed]}, CHAT_B: None}
+        (bench.data / STATE).write_text(json.dumps(state))
+        (bench.data / BOT_FEEDS).write_text(json.dumps({"version": 1, "streams": streams}))
+        plugin = await bench.start()
+        assert plugin._feeds_from_bot(CHAT_A) == [(url, "源")]
+        assert "当前没有" in (await plugin.handle_query_rss_feeds(stream_id=CHAT_A))["content"]
+        await plugin._poll_once()
+        text = bench.host.texts(CHAT_A)
+        assert "条目0" in text and "条目2" in text and "条目1" not in text
+        assert not list(bench.data.glob("*.broken-*")) and "不是对象" in caplog.text
 
     asyncio.run(main())
 
