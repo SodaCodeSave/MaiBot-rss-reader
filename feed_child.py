@@ -172,7 +172,8 @@ def _check_response(response: httpx.Response) -> None:
     codings = [coding.strip().lower() for coding in response.headers.get_list("content-encoding", split_commas=True)]
     # 套两层压缩时几百字节就能解出几 GB；br 与 zstd 没有请求过，解压也不限大小。单层 gzip 或 deflate 最多
     # 放大约 1000 倍，一次多出 64 MiB：实测（2026-12）子进程地址空间峰值 186 MiB，在内存上限之内
-    if len(codings) > 1 or codings[:1] in (["br"], ["zstd"]):
+    # 其余的名字（aws-chunked、identity，或逗号后面空着）httpx 当作没有压缩，有的服务器会写在 gzip 旁边
+    if codings.count("gzip") + codings.count("deflate") > 1 or {"br", "zstd"} & set(codings):
         raise Refused(f"不接受的内容编码：{', '.join(codings)}")
 
 

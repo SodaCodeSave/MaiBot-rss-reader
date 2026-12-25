@@ -98,6 +98,13 @@ def test_the_body_of_a_redirect_is_dropped_unread(server):
     assert len(_fetch(server.url("/feed"))[1]) == 1
 
 
+@pytest.mark.parametrize("coding", ["gzip,aws-chunked", "gzip,", "gzip, identity"])
+def test_one_gzip_with_another_name_beside_it_is_read(server, coding):
+    """有的对象存储这样写；httpx 只认 gzip，其余的名字当作没有压缩。"""
+    server.pages["/feed"] = _answer(200, {"Content-Encoding": coding}, gzip.compress(rss(item(1))))
+    assert [entry.id for entry in _fetch(server.url("/feed"))[1]] == ["id-1"]
+
+
 @pytest.mark.parametrize(
     ("coding", "body"),
     [
