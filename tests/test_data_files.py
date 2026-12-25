@@ -2,10 +2,13 @@
 
 import asyncio
 import json
+import shutil
+from pathlib import Path
 
 import pytest
 
 from conftest import CHAT_A, Bench, item, rss
+from plugin import RssState
 
 STATE, BOT_FEEDS = "rss_state.json", "rss_bot_feeds.json"
 
@@ -71,6 +74,55 @@ def test_a_file_that_cannot_be_read_is_kept_aside(tmp_path, server, broken, capl
             assert aside.read_bytes() == broken
             assert aside.name in caplog.text
             json.loads((bench.data / name).read_text())
+
+    asyncio.run(main())
+
+
+def test_a_save_that_fails_half_way_leaves_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / STATE
+    state = RssState(path)
+    state.save()
+    before = path.read_bytes()
+    real = Path.open
+
+    def full_disk(self, mode="r", *args, **kwargs):
+        file = real(self, mode, *args, **kwargs)
+        if "w" in mode:
+            write = file.write
+
+            def half(text):
+                write(text[: len(text) // 2])
+                raise OSError(28, "No space left on device")
+
+            file.write = half
+        return file
+
+    monkeypatch.setattr(Path, "open", full_disk)
+    with pytest.raises(OSError):
+        state.save()
+    assert path.read_bytes() == before
+
+
+def test_a_move_that_was_interrupted_is_done_again(tmp_path, monkeypatch):
+    """从插件目录搬到数据目录的途中盘满或被杀：不能留下半个文件当成搬好了的。"""
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        _files_of_0_4_3(bench.code, "https://old.example/feed")
+        real = shutil.copyfile
+
+        def killed(source, target):
+            if "bot_feeds" not in str(source):
+                return real(source, target)
+            Path(target).write_bytes(Path(source).read_bytes()[:20])
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(shutil, "copyfile", killed)
+        with pytest.raises(OSError):
+            await bench.start()
+        monkeypatch.setattr(shutil, "copyfile", real)
+        plugin = await bench.start()
+        assert plugin._feeds_from_bot(CHAT_A) == [("https://old.example/feed", "旧名字")]
 
     asyncio.run(main())
 

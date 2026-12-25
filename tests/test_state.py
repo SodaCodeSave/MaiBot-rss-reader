@@ -40,6 +40,14 @@ def test_the_ids_forgotten_first_are_those_gone_the_longest(tmp_path: Path):
     assert _update(state, *range(151, 201), max_seen_ids=50) == []
 
 
+def test_an_item_that_stays_is_not_forgotten(tmp_path: Path):
+    """置顶的条目一直在源里：后面来的再多，它也不算新的。"""
+    state = RssState(tmp_path / "rss_state.json")
+    _update(state, 0, 1, max_seen_ids=50)
+    for number in range(2, 200):
+        assert _update(state, 0, number, max_seen_ids=50) == [f"id-{number}"]
+
+
 def test_the_seen_list_is_bounded_even_when_a_feed_shows_as_many(tmp_path: Path):
     state = RssState(tmp_path / "rss_state.json")
     for start in range(0, 500, 100):

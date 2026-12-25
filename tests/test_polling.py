@@ -9,7 +9,7 @@ import pytest
 
 import plugin as plugin_module
 from conftest import CHAT_A, CHAT_B, Bench, item, rss
-from plugin import CONFIG_RELOAD_SCOPE_SELF, RssReaderPlugin
+from plugin import CONFIG_RELOAD_SCOPE_SELF, RssReaderPlugin, RssState
 
 PAUSED = "聊天回复已暂停"
 
@@ -271,6 +271,88 @@ def test_what_waits_of_a_feed_taken_out_of_the_config_is_not_sent(tmp_path, serv
     asyncio.run(main())
 
 
+def test_what_waited_longest_goes_first(tmp_path, server):
+    urls = [server.url("/one"), server.url("/two")]
+    server.pages.update({"/one": rss(item("a0")), "/two": rss(item("b0"))})
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, url) for url in urls])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        bench.host.append_errors[CHAT_A] = PAUSED
+        server.pages["/one"] = rss(*(item(f"a{n}") for n in range(1, 31)))
+        await plugin._poll_once()
+        server.pages["/two"] = rss(item("b1"), item("b0"))
+        await plugin._poll_once()
+        bench.host.append_errors.clear()
+        await plugin._poll_once()
+        first, second = (text for _, text in bench.host.appended)
+        assert "条目b1" not in first and "条目b1" in second
+
+    asyncio.run(main())
+
+
+def test_removing_the_bot_copy_keeps_what_the_config_feed_has_waiting(tmp_path, server):
+    server.pages["/feed"] = rss(item(1))
+    url = server.url("/feed")
+
+    async def main():
+        plugin = await Bench(tmp_path, []).start()
+        await plugin.handle_add_rss_feed(url, stream_id=CHAT_A)
+        bench = Bench(tmp_path, [(CHAT_A, url)])  # 管理员把同一个源写进了配置
+        plugin = await bench.start()
+        bench.host.append_errors[CHAT_A] = PAUSED
+        server.pages["/feed"] = rss(item(2), item(1))
+        await plugin._poll_once()
+        await plugin.handle_remove_rss_feed(url, stream_id=CHAT_A)
+        bench.host.append_errors.clear()
+        await plugin._poll_once()
+        assert "条目2" in bench.host.texts(CHAT_A)
+
+    asyncio.run(main())
+
+
+def test_one_chat_removing_a_feed_leaves_the_others_their_new_items(tmp_path, server):
+    server.pages["/feed"] = rss(item(1))
+    url = server.url("/feed")
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        plugin = await bench.start()
+        for chat in (CHAT_A, CHAT_B):
+            await plugin.handle_add_rss_feed(url, stream_id=chat)
+        await plugin.handle_remove_rss_feed(url, stream_id=CHAT_A)
+        server.pages["/feed"] = rss(item(2), item(1))
+        await plugin._poll_once()
+        assert "条目2" in bench.host.texts(CHAT_B)
+
+    asyncio.run(main())
+
+
+def test_a_poll_that_raises_does_not_end_the_loop(tmp_path, server, monkeypatch, caplog):
+    server.pages["/feed"] = rss(item(1))
+
+    def full_disk(self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(RssState, "save", full_disk)
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/feed"))])
+        plugin = await bench.start()
+        await plugin.on_load()  # 这一次让循环真的跑起来
+        task = plugin._poll_task
+        while not task.done() and "RSS 轮询异常" not in caplog.text:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        assert not task.done()
+        await plugin.on_unload()  # 卸载时循环结束
+        await asyncio.wait([task])
+        assert task.cancelled()
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+
+
 def test_what_waits_is_bounded_and_a_flooding_feed_displaces_no_other(tmp_path, server, feed):
     async def main():
         bench = Bench(tmp_path, [(CHAT_A, server.url("/flood")), (CHAT_A, feed)], max_items_per_feed=5)
@@ -318,6 +400,7 @@ def test_a_config_change_during_a_delivery_does_not_repeat_it(tmp_path, server, 
         while len(server.requests) == asked:  # 配置变了：下一轮马上开始，不等 300 秒
             await asyncio.sleep(0.01)
         await plugin.on_unload()
+        await plugin._poll_once()  # 打断了的话，没记上的那份这一轮会再送一次
         assert len(bench.host.appended) == 1
 
     asyncio.run(asyncio.wait_for(main(), 20))
