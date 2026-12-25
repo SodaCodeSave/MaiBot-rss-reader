@@ -111,16 +111,17 @@ class FeedError(Exception):
 
 async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssItem]]:
     """在子进程里拉取并解析一个源，返回 (feed 标题, 最新的条目)。取消本协程会结束子进程。"""
+    # 一个源从开始到解析完的总时长：下载给单次超时的两倍，解析给它的 CPU 上限
+    wall_seconds = 2 * cfg.request_timeout_seconds + _CHILD_LIMITS["cpu_seconds"]
     request = {
         "url": url.strip(),
         "timeout": cfg.request_timeout_seconds,
         "allow_http": cfg.allow_http,
         "allow_private_networks": cfg.allow_private_networks,
         "max_items": cfg.max_items_per_feed,
+        "wall_seconds": wall_seconds,
         **_CHILD_LIMITS,
     }
-    # 一个源从开始到解析完的总时长：下载给单次超时的两倍，解析给它的 CPU 上限
-    wall_seconds = 2 * cfg.request_timeout_seconds + _CHILD_LIMITS["cpu_seconds"]
     pipe = asyncio.subprocess.PIPE
     # 环境变量照旧继承：代理与证书的设置在里面
     try:

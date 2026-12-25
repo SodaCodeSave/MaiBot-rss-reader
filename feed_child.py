@@ -1,8 +1,8 @@
 """在子进程里拉取并解析一个 RSS 源。
 
 由 plugin.py 的 ``fetch_feed`` 以脚本方式启动，一次一个源；插件进程从不导入本文件。源里的每个字节都由
-它的主人决定，所以下载、解压、解析全在这里：总时长由父进程限制，CPU 时间与内存由内核限制，超出时死的是
-这个子进程，不是所有插件共用的那个进程。
+它的主人决定，所以下载、解压、解析全在这里：总时长由父进程限制（这里再给自己定一个闹钟，父进程被强行
+杀掉时也会结束），CPU 时间与内存由内核限制，超出时死的是这个子进程，不是所有插件共用的那个进程。
 
 协议：参数是父进程的 sys.path（JSON）；stdin 是一个 JSON 对象（见 ``_answer``）；stdout 是回答：
 ``{"title": …, "items": […]}`` 或 ``{"error": "可以直接给麦麦看的原因"}``。
@@ -15,7 +15,9 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import math
 import re
+import signal
 import socket
 import sys
 from html import unescape
@@ -159,6 +161,21 @@ class _GuardedTransport(httpx.BaseTransport):
             transport.close()
 
 
+def _check_response(response: httpx.Response) -> None:
+    """httpx 的响应钩子，重定向的每一跳都经过：不让正文还没轮到我们计数就在内存里膨胀。"""
+    if response.has_redirect_location:
+        # httpx 会把重定向的正文整个读进内存并解压，不设上限；没有人看它，直接丢掉
+        response.stream.close()
+        response.stream = httpx.ByteStream(b"")
+        response.headers.pop("content-encoding", None)
+        return
+    codings = [coding.strip().lower() for coding in response.headers.get_list("content-encoding", split_commas=True)]
+    # 套两层压缩时几百字节就能解出几 GB；br 与 zstd 没有请求过，解压也不限大小。单层 gzip 或 deflate 最多
+    # 放大约 1000 倍，一次多出 64 MiB：实测（2026-12）子进程地址空间峰值 186 MiB，在内存上限之内
+    if len(codings) > 1 or codings[:1] in (["br"], ["zstd"]):
+        raise Refused(f"不接受的内容编码：{', '.join(codings)}")
+
+
 def download(
     url: str, *, timeout: float, max_bytes: int, allow_http: bool, allow_private_networks: bool
 ) -> bytes:
@@ -178,7 +195,8 @@ def download(
         httpx.Client(
             follow_redirects=True,
             timeout=timeout,
-            event_hooks={"request": [check_hop]},
+            headers={"Accept-Encoding": "gzip, deflate"},
+            event_hooks={"request": [check_hop], "response": [_check_response]},
             transport=None if allow_private_networks else _GuardedTransport(),
         ) as client,
         client.stream("GET", url) as response,
@@ -320,6 +338,9 @@ def _answer(request: dict[str, Any]) -> dict[str, Any]:
 
 def _main() -> None:
     request = json.load(sys.stdin)
+    # 总时限平时由父进程执行；父进程被强行杀掉时没人来收，靠这个闹钟（Windows 没有）
+    if hasattr(signal, "alarm"):
+        signal.alarm(math.ceil(request["wall_seconds"]))
     _set_kernel_limits(request["cpu_seconds"], request["memory_bytes"])
     print(json.dumps(_answer(request)))
 
