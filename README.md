@@ -1,6 +1,6 @@
 # 麦麦 RSS 阅读器
 
-MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文并触发主动处理；提供 `query_rss_feeds` 工具与 `/rss` 命令供麦麦与用户查阅订阅。
+MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文并触发主动处理；提供添加、取消、查阅订阅的工具与 `/rss` 命令。
 
 > *没错是给麦麦**提供** RSS 阅读器不是把麦麦**当作** RSS 阅读器*
 
@@ -18,7 +18,7 @@ MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文�
 > [!NOTE]
 > 秉承着能力分离的理念，本插件暂时没有添加网页抓取能力的打算。
 
-同时，本插件也有让麦麦**检索 RSS 推送**和让麦麦**自行添加 RSS 推送**的功能。
+同时，本插件也有让麦麦**检索 RSS 推送**和让麦麦**自行添加、取消 RSS 推送**的功能。
 
 提示：你也可以不手动配置RSS流，用自然语言询问麦麦有什么想关注的RSS，让麦麦自己决定自己想看什么。（需要联网搜索能力）
 
@@ -29,9 +29,9 @@ MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文�
 
 - 按可配置间隔全局拉取 RSS（客户端 pull）
 - 按 **聊天流（stream_id）** 配置多个 RSS 源
-- 新内容：聚合、排序、格式化后注入 Maisaka 上下文，并触发一次 proactive（每 stream 每轮最多一次）
+- 新内容：聚合、排序、格式化后注入 Maisaka 上下文，并触发一次 proactive（每 stream 每轮最多一次）；聊天暂时送不进去时留着，下一轮再送
 - 麦麦可通过 `query_rss_feeds` 工具主动查询完整订阅（支持关键词过滤）
-- 麦麦可通过 `add_rss_feed` 工具为当前聊天流添加订阅（写入本地 `rss_bot_feeds.json`，不修改 `config.toml`）
+- 麦麦可通过 `add_rss_feed` 工具为当前聊天流添加订阅（写入 `rss_bot_feeds.json`，不修改 `config.toml`），通过 `remove_rss_feed` 取消自己添加的
 - 用户可在已配置的聊天流中使用 `/rss` 命令查看订阅
 - 用户可在任意聊天流发送 `/rss_list` 查看配置文件与麦麦自行添加的订阅列表
 - 用户可在任意聊天流发送 `/rss_stream_id` 获取该流的 ID（便于填写配置）
@@ -39,14 +39,14 @@ MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文�
 ## 安装
 
 1. 将本目录放入 MaiBot 的 `plugins/`（或通过 WebUI 安装插件）
-2. 确保 Host 已安装 `maibot-plugin-sdk >= 2.5.1`
-3. **重启 MaiBot 一次**——`_manifest.json` 中声明的 `feedparser` 会由 Host 自动安装到运行环境
+2. 需要 MaiBot 1.0.9 及以上（SDK 2.6.0 及以上）
+3. **重启 MaiBot 一次**——`_manifest.json` 中声明的 `feedparser` 与 `httpx` 会由 Host 自动安装到运行环境
 4. 在 WebUI 或 `config.toml` 中启用插件并配置 RSS 源
 
-若日志仍报 `No module named 'feedparser'`，可在 MaiBot 同一 Python 环境中手动安装：
+若日志仍报「缺少依赖 feedparser」，可在 MaiBot 同一 Python 环境中手动安装：
 
 ```bash
-pip install 'feedparser>=6.0.0'
+pip install 'feedparser>=6.0.0' 'httpx>=0.28.0'
 ```
 
 ## 配置说明
@@ -108,31 +108,42 @@ name = "IEEE Spectrum 首页"
 | `item_separator`                | 无                                                              |
 
 
-模板使用 `str.replace` 渲染，占位符格式为 `{key}`。
+占位符格式为 `{key}`；条目自己的文字里出现的 `{…}` 原样保留。
 
 ### 出站安全（SSRF 防护）
 
-插件会定时拉取 RSS 并将内容写入 Maisaka 内部上下文。默认启用出站 URL 安全策略：
+插件会定时拉取 RSS 并将内容写入 Maisaka 内部上下文，而聊天里的任何人都可以请麦麦添加一个源。默认启用出站 URL 安全策略：
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `allow_private_networks` | `false` | 是否允许抓取内网 / 环回 / 链路本地 / 云 metadata 等保留地址 |
+| `allow_private_networks` | `false` | 是否允许抓取内网 / 环回 / 链路本地 / 运营商级 NAT（`100.64.0.0/10`，Tailscale 也用它）/ 云 metadata 等保留地址 |
 | `allow_http` | `false` | 是否允许 `http://` 订阅（默认仅 `https://`） |
 
-- 添加订阅（`add_rss_feed`）、定时轮询、`/rss` 刷新均受同一策略约束
-- 每次 HTTP 请求（含重定向各跳）都会重复校验目标地址
+- 添加订阅（`add_rss_feed`）与定时轮询受同一策略约束
+- 每一跳（含重定向）只解析一次域名，检查过的地址就是实际连接的地址；经 `HTTP(S)_PROXY` 代理时域名由代理解析，只能按本机的解析结果检查
 - 确有需要访问内网 RSS 或 http 源时，请在配置中**显式**开启对应开关
 
-若 `rss_bot_feeds.json` 中已有被拦截的恶意 URL，轮询会失败并在日志中 warning；可手动编辑该文件删除。
+被拦截的源轮询时会失败，并在日志中 warning；让麦麦用 `remove_rss_feed` 取消即可。
+
+### 一个源最多用多少
+
+每个源在单独的子进程（`feed_child.py`）里拉取和解析，超出上限的只是这个源这一轮失败，日志里有一行原因：
+
+- 解压后 32 MiB（见过的最大的播客源是 20 MiB）、30 秒 CPU、512 MiB 内存（Windows 没有后两项）
+- 从开始到解析完，`request_timeout_seconds` 的两倍再加 30 秒（默认 70 秒）
+- 每个源只看最新的 `max_items_per_feed` 条；摘要取前 500 字，标题取前 300 字
 
 ## 行为说明
 
 - **首次拉取**：某 feed 第一次被拉取时只建立基线（记录已见条目），不会触发 proactive，避免启动时轰炸用户
 - **新内容通知**：仅对真正的新条目注入内部上下文并触发 proactive；默认 intent 明确说明 RSS **不会直接发给用户**，仅供麦麦自己阅读，鼓励按需抓取原文、自主决定是否分享
 - **[塑料内存条](https://github.com/yufei-pan/MaiBot-plastic-memory-plugin)**：本插件不依赖便利贴插件；可与塑料内存条配合，麦麦若判断不宜立刻打扰用户，可先记下稍后再聊
+- **送不进去的内容**：聊天已暂停、刚启动会话还没有载入时，新条目留在 `rss_state.json` 里，每一轮再试，送到为止；每个聊天替每个源最多留最新的 `max_items_per_feed` 条。宿主没有及时回答时不知道送到了没有，也会再送一次
+- **一次最多 30 条**：一轮新内容更多时（比如停机很久之后），剩下的下一轮接着送，等得久的在前
+- **`/rss` 与 `query_rss_feeds`** 显示的是最近一次轮询的结果，不会当场去拉取
 - **未配置 stream**：`/rss` 命令静默无响应；`query_rss_feeds` 返回「没有 RSS 订阅」提示
-- **双来源订阅**：`config.toml` 中的订阅与麦麦通过 `add_rss_feed` 添加的订阅在运行时合并；后者保存在 `rss_bot_feeds.json`（已 gitignore）
-- **`rss_state.json` 体积**：`items` 缓存按 `max_items_per_feed` 有界；`seen_ids` 按 `max_seen_ids_per_feed`（默认 500）裁剪，长期运行体量可预测
+- **双来源订阅**：`config.toml` 中的订阅与麦麦通过 `add_rss_feed` 添加的订阅在运行时合并；后者保存在 `rss_bot_feeds.json`。`remove_rss_feed` 只取消后者
+- **`rss_state.json` 体积**：缓存与等待投递的条目按 `max_items_per_feed` 有界；已见 ID 按 `max_seen_ids_per_feed`（默认 500）裁剪，先忘掉离开源最久的
 
 ### 工具与命令
 
@@ -140,6 +151,7 @@ name = "IEEE Spectrum 首页"
 | 名称                | 说明                                                            |
 | ----------------- | ------------------------------------------------------------- |
 | `add_rss_feed`    | 校验 URL 后为当前聊天流添加 RSS；重复 URL 返回「已订阅」                           |
+| `remove_rss_feed` | 按地址或显示名称取消麦麦在当前聊天流添加的订阅；配置文件里的不动                              |
 | `query_rss_feeds` | 麦麦自行查阅当前流 RSS（内部上下文，不会发给用户）；返回内容含提示（鼓励抓取原文、按己意行动）；可选 `feed_name`、`keywords` |
 | `/rss`            | 向用户发送当前流合并后的订阅内容                                              |
 | `/rss_list`       | 分开展示配置文件订阅与麦麦自行添加的订阅                                          |
@@ -148,19 +160,22 @@ name = "IEEE Spectrum 首页"
 
 ## 目录结构
 
-单文件插件，所有逻辑在 `plugin.py` 中。运行时数据：
+`plugin.py` 是插件，`feed_child.py` 是它为每个源启动的子进程。运行时数据在宿主分配的数据目录 `data/plugins/com.0-hz.rss-reader/`：
 
 
 | 文件                   | 用途                            |
 | -------------------- | ----------------------------- |
-| `rss_state.json`     | 各 feed 的缓存条目与已见 ID（gitignore） |
-| `rss_bot_feeds.json` | 麦麦通过工具添加的订阅（gitignore）        |
+| `rss_state.json`     | 各 feed 的缓存条目与已见 ID，各聊天等待投递的条目 |
+| `rss_bot_feeds.json` | 麦麦通过工具添加的订阅                   |
+
+
+0.4.3 及更早把它们放在插件目录里，第一次启动时会自动搬过来。读不出来的文件会改名为 `*.broken-<时间>` 留在旁边，并在日志里说明。
 
 
 ## 开发与测试
 
 ```bash
-cd Maibot-rss-reader
+cd MaiBot-rss-reader
 python3 -m venv .venv && source .venv/bin/activate
 pip install feedparser httpx pytest
 # 若在 mai-bot-plugins monorepo 内，conftest 会自动找到 ../maibot-plugin-sdk；

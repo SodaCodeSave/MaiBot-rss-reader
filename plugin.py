@@ -1,7 +1,7 @@
 """麦麦 RSS 阅读器插件。
 
 周期性拉取配置的 RSS 源，将新内容注入 Maisaka 上下文并触发主动处理；
-提供 query_rss_feeds 工具与 /rss 命令供麦麦与用户查阅订阅。
+提供添加、取消、查阅订阅的工具与 /rss 命令。拉取与解析在 feed_child.py 的子进程里。
 """
 
 from __future__ import annotations
@@ -67,6 +67,9 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 MAX_ITEMS_PER_APPEND = 30
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
+# 模板里的示例聊天流。很多人原样留着（订阅由麦麦自己加），宿主里没有这样的聊天：不为它们拉取，
+# 否则每一轮都要投递失败一次
+_EXAMPLE_STREAM_IDS = {"0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"}
 
 _logger = logging.getLogger("plugin.com.0-hz.rss-reader")  # 与 ctx.logger 是同一个
 _Data = TypeVar("_Data")
@@ -850,7 +853,9 @@ class RssSectionConfig(PluginConfigBase):
     request_timeout_seconds: float | None = Field(
         default=None,
         ge=1.0,
-        description="HTTP 请求超时（秒）；留空使用插件内置默认",
+        description=(
+            "单次连接或读取的超时（秒）；一个源从开始拉取到解析完，最多用它的两倍再加 30 秒。留空使用插件内置默认"
+        ),
         json_schema_extra={"placeholder": str(int(DEFAULT_REQUEST_TIMEOUT_SECONDS))},
     )
     max_concurrent_fetches: int | None = Field(
@@ -862,7 +867,10 @@ class RssSectionConfig(PluginConfigBase):
     max_items_per_feed: int | None = Field(
         default=None,
         ge=1,
-        description="每个 feed 缓存/返回的最大条目数；留空使用插件内置默认",
+        description=(
+            "每个 feed 只看最新的这么多条：缓存、查询，以及聊天暂时送不进去时替它留着的都按这个数。"
+            "留空使用插件内置默认"
+        ),
         json_schema_extra={"placeholder": str(DEFAULT_MAX_ITEMS_PER_FEED)},
     )
     max_seen_ids_per_feed: int | None = Field(
@@ -1097,7 +1105,7 @@ class RssReaderPlugin(MaiBotPlugin):
         for stream in self.config.rss.streams:
             if stream.enabled:
                 stream_id = stream.stream_id.strip()
-                if stream_id:
+                if stream_id and stream_id not in _EXAMPLE_STREAM_IDS:
                     stream_ids.add(stream_id)
         if self._bot_feeds is not None:
             stream_ids.update(self._bot_feeds.all_stream_ids())

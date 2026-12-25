@@ -1,11 +1,15 @@
 """配置占位空值解析与旧版默认值迁移测试。"""
 
+import tomllib
+from pathlib import Path
 from typing import Any
 
+import plugin as plugin_module
 from plugin import (
     CURRENT_CONFIG_VERSION,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_PROACTIVE_INTENT_TEMPLATE,
+    RssReaderPlugin,
     RssSectionConfig,
     _migrate_legacy_baked_defaults,
     _migrate_nested_stream_feeds,
@@ -139,3 +143,12 @@ def test_webui_blank_optional_scalars_normalize():
     _assert_no_none(normalized)
     assert "poll_interval_seconds" not in normalized["rss"]
     assert "allow_http" not in normalized["rss"]
+
+
+def test_the_shipped_example_chats_are_not_polled():
+    """很多人原样留着模板：示例里的聊天不存在，为它们拉取只会每一轮都投递失败一次。"""
+    shipped = tomllib.loads((Path(plugin_module.__file__).with_name("config.default.toml")).read_text("utf-8"))
+    plugin = RssReaderPlugin()
+    plugin.set_plugin_config(shipped)
+    assert len(plugin.config.rss.feeds) == 3
+    assert plugin._collect_feed_index() == {}
