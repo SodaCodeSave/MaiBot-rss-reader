@@ -1,0 +1,244 @@
+"""轮询、投递与订阅管理：真的插件与子进程，本机上的假源，按宿主真实形状回答的假宿主。"""
+
+import asyncio
+import time
+
+import pytest
+
+import plugin as plugin_module
+from conftest import CHAT_A, CHAT_B, Bench, item, rss
+from plugin import CONFIG_RELOAD_SCOPE_SELF
+
+PAUSED = "聊天回复已暂停"
+
+
+@pytest.fixture
+def feed(server):
+    """一个源，基线里有条目 1。"""
+    server.pages["/feed"] = rss(item(1))
+    return server.url("/feed")
+
+
+def test_new_items_reach_every_chat_once(tmp_path, server, feed):
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed), (CHAT_B, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        assert bench.host.appended == []
+        server.pages["/feed"] = rss(item(2), item(1))
+        await plugin._poll_once()
+        await plugin._poll_once()
+        assert sorted(stream for stream, _ in bench.host.appended) == [CHAT_A, CHAT_B]
+        assert sorted(bench.host.triggered) == [CHAT_A, CHAT_B]
+        text = bench.host.texts(CHAT_A)
+        assert "条目2" in text and "条目1" not in text
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("failure", [PAUSED, TimeoutError("请求 cap.call 超时")])
+def test_an_append_that_fails_is_tried_again_until_it_succeeds(tmp_path, server, feed, failure, caplog):
+    """宿主的回答是 success=false，或者没有回答；插件中途重启也不丢。"""
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed), (CHAT_B, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        bench.host.append_errors[CHAT_A] = failure
+        server.pages["/feed"] = rss(item(2), item(1))
+        await plugin._poll_once()
+        assert "条目2" in bench.host.texts(CHAT_B)
+        assert bench.host.triggered == [CHAT_B]
+        assert len([record for record in caplog.records if CHAT_A in record.getMessage()]) == 1
+
+        plugin = await bench.start()
+        server.pages["/feed"] = rss(item(3), item(2), item(1))
+        await plugin._poll_once()
+        assert bench.host.texts(CHAT_A) == ""
+
+        bench.host.append_errors.clear()
+        await plugin._poll_once()
+        await plugin._poll_once()
+        for chat in (CHAT_A, CHAT_B):
+            assert [bench.host.texts(chat).count(f"条目{n}") for n in (1, 2, 3)] == [0, 1, 1]
+
+    asyncio.run(main())
+
+
+def test_a_trigger_that_fails_does_not_bring_the_items_again(tmp_path, server, feed, caplog):
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        bench.host.trigger_error = "未找到已存在的聊天流"
+        server.pages["/feed"] = rss(item(2), item(1))
+        await plugin._poll_once()
+        await plugin._poll_once()
+        assert len(bench.host.appended) == len(bench.host.triggered) == 1
+        assert "没能触发主动处理" in caplog.text
+
+    asyncio.run(main())
+
+
+def test_a_feed_that_never_answers_does_not_stop_the_others(tmp_path, server, feed, monkeypatch):
+    limits = getattr(plugin_module, "_CHILD_LIMITS", {})
+    monkeypatch.setattr(plugin_module, "_CHILD_LIMITS", {**limits, "cpu_seconds": -1}, raising=False)
+
+    def drip(request):
+        request.send_response(200)
+        request.end_headers()
+        try:
+            while True:
+                request.wfile.write(b" ")
+                time.sleep(0.05)
+        except OSError:
+            pass
+
+    async def main():
+        bench = Bench(
+            tmp_path, [(CHAT_A, server.url("/drip")), (CHAT_A, feed)], request_timeout_seconds=1.5
+        )
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages.update({"/drip": drip, "/feed": rss(item(2), item(1))})
+        await asyncio.wait_for(plugin._poll_once(), 10)
+        assert "条目2" in bench.host.texts(CHAT_A)
+
+    asyncio.run(main())
+
+
+def test_an_answer_that_is_no_feed_leaves_everything_as_it_was(tmp_path, server):
+    """第一次拉到的是登录页的话，不能拿它当基线：那样整个源都算新的。"""
+    url = server.url("/feed")
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, url)])
+        plugin = await bench.start()
+        for page in (b"<html><title>login</title></html>", rss(item(1), item(2)), b"<html></html>"):
+            server.pages["/feed"] = page
+            await plugin._poll_once()
+        assert bench.host.appended == []
+        assert "条目1" in (await plugin.handle_query_rss_feeds(stream_id=CHAT_A))["content"]
+
+    asyncio.run(main())
+
+
+def test_a_long_backlog_comes_in_portions_and_whole(tmp_path, server):
+    """两个源一次来 80 条：分三轮送完，等得久的在前，一条不少一条不多。"""
+    urls = [server.url("/one"), server.url("/two")]
+    dated = [item(n, f"{n % 28 + 1:02d} Jan {2000 + n} 00:00:00 GMT") for n in range(90)]
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, url) for url in urls], max_items_per_feed=40)
+        plugin = await bench.start()
+        server.pages.update({"/one": rss(dated[0]), "/two": rss(dated[1])})
+        await plugin._poll_once()
+        server.pages.update({"/one": rss(*dated[10:50]), "/two": rss(*dated[50:90])})
+        portions = []
+        for _ in range(4):
+            await plugin._poll_once()
+            portions.append(bench.host.texts(CHAT_A).count("### ") - sum(portions))
+        assert portions == [30, 30, 20, 0]
+        assert sorted(line for _, text in bench.host.appended for line in text.splitlines() if "### " in line) == sorted(
+            f"### 条目{n}" for n in range(10, 90)
+        )
+
+    asyncio.run(main())
+
+
+def test_what_waits_is_bounded_and_a_flooding_feed_displaces_no_other(tmp_path, server, feed):
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/flood")), (CHAT_A, feed)], max_items_per_feed=5)
+        plugin = await bench.start()
+        server.pages["/flood"] = rss(item("洪0-0"))
+        await plugin._poll_once()
+        bench.host.append_errors[CHAT_A] = PAUSED
+        server.pages["/feed"] = rss(item(2), item(1))
+        for turn in range(1, 5):
+            server.pages["/flood"] = rss(*(item(f"洪{turn}-{n}", "Fri, 01 Jan 2999 00:00:00 GMT") for n in range(5)))
+            await plugin._poll_once()
+        assert len(plugin._state.pending(CHAT_A)) == 6
+        bench.host.append_errors.clear()
+        await plugin._poll_once()
+        text = bench.host.texts(CHAT_A)
+        assert "条目2" in text and text.count("条目洪4-") == 5 and "洪3" not in text
+
+    asyncio.run(main())
+
+
+def test_a_config_change_during_a_delivery_does_not_repeat_it(tmp_path, server, feed):
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages["/feed"] = rss(item(2), item(1))
+
+        arrived, answer = asyncio.Event(), asyncio.Event()
+        rpc = bench.host.rpc
+
+        async def slow(method, plugin_id="", payload=None, **kwargs):
+            result = await rpc(method, plugin_id, payload, **kwargs)
+            arrived.set()
+            await answer.wait()
+            return result
+
+        bench.host.rpc = slow
+        plugin = await bench.start()
+        await plugin.on_load()  # 这一次让循环真的跑起来
+        await arrived.wait()
+        await plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, {}, "")
+        await asyncio.sleep(0)
+        answer.set()
+        asked = len(server.requests)
+        while len(server.requests) == asked:  # 配置变了：下一轮马上开始，不等 300 秒
+            await asyncio.sleep(0.01)
+        await plugin.on_unload()
+        assert len(bench.host.appended) == 1
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+
+
+def test_adding_a_feed_another_chat_already_has_loses_nothing(tmp_path, server, feed):
+    """条目 2 在上次轮询之后、第二个聊天添加之前出现。"""
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages["/feed"] = rss(item(2), item(1))
+        answer = await plugin.handle_add_rss_feed(feed, name="B 起的名字", stream_id=CHAT_B)
+        assert "已为当前聊天流添加" in answer["content"]
+        await plugin._poll_once()
+        assert "条目2" in bench.host.texts(CHAT_A) and "条目2" in bench.host.texts(CHAT_B)
+        # 各聊天看到自己起的名字
+        assert "来源：测试源" in bench.host.texts(CHAT_A)
+        assert "来源：B 起的名字" in bench.host.texts(CHAT_B)
+
+    asyncio.run(main())
+
+
+def test_reading_the_feeds_takes_nothing_from_the_next_poll(tmp_path, server, feed):
+    """/rss 与 query_rss_feeds 不去拉取：从前它们把刚出现的条目标成已见，谁也收不到通知。"""
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, feed), (CHAT_B, feed)])
+        plugin = await bench.start()
+        await plugin._poll_once()
+        server.pages["/feed"] = rss(item(2), item(1))
+        plugin._state.get_feed_state(feed).last_fetch = "2020-01-01T00:00:00+00:00"
+        assert "条目1" in (await plugin.handle_query_rss_feeds(stream_id=CHAT_A))["content"]
+        await plugin._poll_once()
+        assert "条目2" in bench.host.texts(CHAT_A) and "条目2" in bench.host.texts(CHAT_B)
+
+    asyncio.run(main())
+
+
+def test_an_address_that_cannot_be_added(tmp_path, server):
+    async def main():
+        bench = Bench(tmp_path, [], allow_private_networks=False)
+        plugin = await bench.start()
+        answer = await plugin.handle_add_rss_feed(server.url("/feed"), stream_id=CHAT_A)
+        assert "内网/保留地址" in answer["content"]
+        assert plugin._feeds_from_bot(CHAT_A) == [] and server.requests == []
+
+    asyncio.run(main())

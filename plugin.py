@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import tomllib
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from types import UnionType
 from typing import Any, Protocol, Sequence, Union, get_args, get_origin
 
@@ -59,6 +60,9 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_CONCURRENT_FETCHES = 5
 DEFAULT_MAX_ITEMS_PER_FEED = 30
 DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
+# 一次注入最多几条，剩下的下一轮再来：每条连标题、链接、摘要约 0.8 KB，三十条约 24 KB。停机一夜后几十个源
+# 一起补上时，不至于一条消息就占满聊天的上下文
+MAX_ITEMS_PER_APPEND = 30
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
 
@@ -427,35 +431,61 @@ class BotFeedsStore:
 
 
 class RssState:
+    """各源的已见列表与缓存，和还没有送进聊天的条目。改动由调用者 ``save``。"""
+
     def __init__(self, path: Path) -> None:
         self._path = path
         self._feeds: dict[str, FeedState] = {}
+        # 聊天流 → 还没有送到的新条目，旧的在前。0.4.3 及更早的文件没有它，它们读这个文件时也不看它
+        self._pending: dict[str, list[RssItem]] = {}
         self.load()
 
     def load(self) -> None:
         if not self._path.exists():
-            self._feeds = {}
             return
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            self._feeds = {}
             return
-        feeds_raw = raw.get("feeds", {})
-        if not isinstance(feeds_raw, dict):
-            self._feeds = {}
-            return
-        self._feeds = {
-            str(url): FeedState.from_dict(state if isinstance(state, dict) else {})
-            for url, state in feeds_raw.items()
+        self._feeds = {url: FeedState.from_dict(state) for url, state in raw.get("feeds", {}).items()}
+        self._pending = {
+            stream_id: [_item_from_dict(item) for item in items]
+            for stream_id, items in raw.get("pending", {}).items()
         }
 
     def save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"feeds": {url: state.to_dict() for url, state in self._feeds.items()}}
+        payload = {
+            "feeds": {url: state.to_dict() for url, state in self._feeds.items()},
+            "pending": {stream_id: [asdict(item) for item in items] for stream_id, items in self._pending.items()},
+        }
         temp_path = self._path.with_suffix(self._path.suffix + ".tmp")
         temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp_path, self._path)
+
+    def queue(self, stream_id: str, new_items: Sequence[RssItem], *, max_per_feed: int) -> None:
+        """把一个源的新条目（新的在前）排到这个聊天的队尾。
+
+        上限按源算，留最新的：一个聊天很久送不进去时队伍有界，刷屏的源也挤不掉别的源。
+        """
+        waiting = self._pending.get(stream_id, []) + list(reversed(new_items))
+        for feed_url in {item.feed_url for item in new_items}:
+            same_feed = [item for item in waiting if item.feed_url == feed_url]
+            for item in same_feed[:-max_per_feed]:
+                waiting.remove(item)
+        if waiting:
+            self._pending[stream_id] = waiting
+
+    def pending(self, stream_id: str) -> list[RssItem]:
+        return list(self._pending.get(stream_id, []))
+
+    def settle(self, stream_id: str, delivered: Sequence[RssItem]) -> None:
+        """这些条目送到了，不再等。"""
+        waiting = [item for item in self._pending.get(stream_id, []) if item not in delivered]
+        if waiting:
+            self._pending[stream_id] = waiting
+        else:
+            self._pending.pop(stream_id, None)
 
     def get_feed_state(self, feed_url: str) -> FeedState:
         if feed_url not in self._feeds:
@@ -923,6 +953,21 @@ def _load_config_dict_from_disk(plugin_dir: Path) -> dict[str, Any] | None:
         return None
     return loaded if isinstance(loaded, dict) else None
 
+async def _host_error(call: Awaitable[Any]) -> str:
+    """等一次宿主能力调用，返回失败的原因，成功是空串。
+
+    宿主做不到时（聊天已暂停、会话还没有载入、名单不允许）不抛异常，而是回答
+    ``{"success": false, "error": …}``；没有及时回答或断线时 SDK 才抛异常。
+    """
+    try:
+        answer = await call
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if isinstance(answer, dict) and answer.get("success"):
+        return ""
+    return f"宿主回答 {answer}"
+
+
 class RssReaderPlugin(MaiBotPlugin):
     config_model = RssReaderPluginConfig
 
@@ -932,7 +977,7 @@ class RssReaderPlugin(MaiBotPlugin):
         self._state: RssState | None = None
         self._bot_feeds: BotFeedsStore | None = None
         self._poll_task: asyncio.Task[None] | None = None
-        self._poll_stop = asyncio.Event()
+        self._poll_now = asyncio.Event()
 
     def _rss(self) -> EffectiveRssConfig:
         return resolve_effective_rss_config(self.config.rss)
@@ -954,7 +999,7 @@ class RssReaderPlugin(MaiBotPlugin):
                 self.set_plugin_config(restored)
         self._state = RssState(self._plugin_dir / "rss_state.json")
         self._bot_feeds = BotFeedsStore(self._plugin_dir / "rss_bot_feeds.json")
-        self._restart_poll_loop()
+        self._poll_task = asyncio.create_task(self._poll_loop())
         self.ctx.logger.info("麦麦 RSS 阅读器插件已加载")
 
     async def on_unload(self) -> None:
@@ -964,7 +1009,7 @@ class RssReaderPlugin(MaiBotPlugin):
     async def on_config_update(self, scope: str, config_data: dict[str, object], version: str) -> None:
         del config_data, version
         if scope == CONFIG_RELOAD_SCOPE_SELF:
-            self._restart_poll_loop()
+            self._poll_now.set()
             self.ctx.logger.info("麦麦 RSS 阅读器配置已更新")
 
     def _is_enabled(self) -> bool:
@@ -1034,33 +1079,24 @@ class RssReaderPlugin(MaiBotPlugin):
                 index.setdefault(url, []).append((stream_id, name))
         return index
 
-    def _restart_poll_loop(self) -> None:
-        self._stop_poll_loop()
-        if not self._is_enabled():
-            return
-        self._poll_stop = asyncio.Event()
-        self._poll_task = asyncio.create_task(self._poll_loop())
-
     def _stop_poll_loop(self) -> None:
         if self._poll_task is not None:
-            self._poll_stop.set()
             self._poll_task.cancel()
             self._poll_task = None
 
     async def _poll_loop(self) -> None:
-        while not self._poll_stop.is_set():
+        """整个插件只有这一个循环：两轮轮询从不同时进行。
+
+        配置变了只是提前开始下一轮，不打断正在进行的：打断一次注入就不知道它到了没有。
+        """
+        while True:
+            self._poll_now.clear()
             try:
                 await self._poll_once()
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 self.ctx.logger.error("RSS 轮询异常: %s", exc, exc_info=True)
-            interval = max(30, self._rss().poll_interval_seconds)
-            try:
-                await asyncio.wait_for(self._poll_stop.wait(), timeout=interval)
-                break
-            except asyncio.TimeoutError:
-                continue
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._poll_now.wait(), timeout=self._rss().poll_interval_seconds)
 
     async def _poll_once(self) -> None:
         if not self._is_enabled() or self._state is None:
@@ -1075,55 +1111,62 @@ class RssReaderPlugin(MaiBotPlugin):
 
         results = await asyncio.gather(*(fetch(url) for url in urls), return_exceptions=True)
 
-        # 拉取要花时间，以现在的订阅为准：期间退订的不再要
+        # 拉取要花时间，以现在的订阅为准：期间退订的不再要。从这里到写盘没有 await，
+        # 一个条目标为已见与排进待送的队伍总是同一次写盘
         index = self._collect_feed_index()
-        new_by_stream: dict[str, list[RssItem]] = {}
         for url, result in zip(urls, results):
             if isinstance(result, BaseException):
                 self.ctx.logger.warning("拉取 RSS 失败 url=%s: %s", url, result)
             elif url in index:
                 new_items = self._state.update_feed(url, result[1], max_seen_ids=self._max_seen_ids())
                 for stream_id, name in index[url]:
-                    new_by_stream.setdefault(stream_id, []).extend(_named(new_items, name))
+                    self._state.queue(stream_id, _named(new_items, name), max_per_feed=cfg.max_items_per_feed)
         self._state.save()
 
-        notify_tasks = [
-            self._notify_stream(stream_id, sort_items_by_published(items))
-            for stream_id, items in new_by_stream.items()
-            if items
-        ]
-        if notify_tasks:
-            await asyncio.gather(*notify_tasks, return_exceptions=True)
+        streams = {stream_id for bindings in index.values() for stream_id, _ in bindings}
+        for error in await asyncio.gather(*map(self._deliver, streams), return_exceptions=True):
+            if isinstance(error, BaseException):
+                self.ctx.logger.error("RSS 投递异常", exc_info=error)
 
-    async def _notify_stream(self, stream_id: str, new_items: list[RssItem]) -> None:
-        if not new_items:
+    async def _deliver(self, stream_id: str) -> None:
+        """把等着的条目送进一个聊天，等得最久的在前。送不进去的留着，下一轮再来。
+
+        宿主没有回答（超时、断线）的也算没送到：宁可再来一遍，也不丢。
+        """
+        assert self._state is not None
+        items = self._state.pending(stream_id)[:MAX_ITEMS_PER_APPEND]
+        if not items:
             return
         rss_cfg = self._rss()
-        feed_names = ", ".join(sorted({item.feed_name or item.feed_url for item in new_items}))
-        count = len(new_items)
+        feeds = sorted({item.feed_name for item in items})
+        values = {"count": len(items), "feed_names": ", ".join(feeds), "stream_id": stream_id}
 
-        content = render_preamble(rss_cfg, count=count, feed_names=feed_names, stream_id=stream_id)
-        content += format_items(new_items, rss_cfg)
-        visible = render_visible_text(rss_cfg, count=count, feed_names=feed_names, stream_id=stream_id)
+        error = await _host_error(
+            self.ctx.maisaka.context.append(
+                stream_id=stream_id,
+                segments=[
+                    {"type": "text", "content": render_preamble(rss_cfg, **values) + format_items(items, rss_cfg)}
+                ],
+                visible_text=render_visible_text(rss_cfg, **values),
+                source_kind="plugin:rss-reader",
+            )
+        )
+        if error:
+            self.ctx.logger.warning("RSS 新内容没有送进聊天 %s，下一轮再试: %s", stream_id, error)
+            return
+        self._state.settle(stream_id, items)
+        self._state.save()
 
-        await self.ctx.maisaka.context.append(
-            stream_id=stream_id,
-            segments=[{"type": "text", "content": content}],
-            visible_text=visible,
-            source_kind="plugin:rss-reader",
+        error = await _host_error(
+            self.ctx.maisaka.proactive.trigger(
+                stream_id=stream_id,
+                intent=render_proactive_intent(rss_cfg, **values),
+                reason="rss_new_items",
+                metadata={"count": len(items), "feeds": feeds, "plugin": "rss-reader"},
+            )
         )
-        await self.ctx.maisaka.proactive.trigger(
-            stream_id=stream_id,
-            intent=render_proactive_intent(
-                rss_cfg, count=count, feed_names=feed_names, stream_id=stream_id
-            ),
-            reason="rss_new_items",
-            metadata={
-                "count": count,
-                "feeds": sorted({item.feed_name or item.feed_url for item in new_items}),
-                "plugin": "rss-reader",
-            },
-        )
+        if error:
+            self.ctx.logger.warning("RSS 新内容已送进聊天 %s，但没能触发主动处理: %s", stream_id, error)
 
     def _collect_stream_items(
         self, stream_id: str, *, feed_name_filter: str = ""

@@ -132,7 +132,7 @@ class Bench:
         self.code.mkdir(exist_ok=True)
         self.host = FakeHost()
         self.config = {
-            "plugin": {"enabled": True},
+            "plugin": {"enabled": True, "config_version": "1.3.0"},
             "rss": {
                 "allow_http": True,
                 "allow_private_networks": True,
