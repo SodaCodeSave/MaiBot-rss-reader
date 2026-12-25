@@ -10,8 +10,10 @@ import threading
 import time
 import zlib
 
+import httpx
 import pytest
 
+import feed_child
 import plugin
 from conftest import item, rss
 from plugin import FeedError, RssSectionConfig, fetch_feed, resolve_effective_rss_config
@@ -121,7 +123,9 @@ def test_content_codings_that_can_balloon_are_refused(server, coding, body):
         _fetch(server.url("/feed"))
 
 
-def test_only_gzip_and_deflate_are_asked_for(server):
+def test_only_gzip_and_deflate_are_asked_for(server, monkeypatch):
+    # 装了 brotli 或 zstandard 的环境里 httpx 自己会多要这两种
+    monkeypatch.setattr(httpx._client, "ACCEPT_ENCODING", "gzip, deflate, br, zstd")
     asked = []
 
     def page(request):
@@ -129,8 +133,10 @@ def test_only_gzip_and_deflate_are_asked_for(server):
         _answer(200, {"Content-Encoding": "deflate"}, zlib.compress(rss(item(1))))(request)
 
     server.pages["/feed"] = page
-    assert len(_fetch(server.url("/feed"))[1]) == 1
-    assert asked == ["gzip, deflate"]
+    body = feed_child.download(
+        server.url("/feed"), allow_http=True, allow_private_networks=True, timeout=5, max_bytes=100_000
+    )
+    assert b"<rss" in body and asked == ["gzip, deflate"]
 
 
 # 插件进程：拉一个源，总时长 2 × 1.5 - 1 = 2 秒

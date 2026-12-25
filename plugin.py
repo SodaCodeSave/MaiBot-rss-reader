@@ -1396,9 +1396,16 @@ class RssReaderPlugin(MaiBotPlugin):
         if not polled:
             self._state.forget_feed(normalized_url)
             self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())
-            await self._state.save()
+            await self._save_state_after_a_tool()
 
         return {"content": f"已为当前聊天流添加 RSS：{display_name}（{normalized_url}）"}
+
+    async def _save_state_after_a_tool(self) -> None:
+        """订阅的增减已经写好，工具不能再说没做成；状态没能写盘时，下一轮轮询会再写。"""
+        try:
+            await self._state.save()
+        except OSError as exc:
+            self.ctx.logger.warning("rss_state.json 没能写盘，下一轮再写: %s", exc)
 
     @Tool(
         "remove_rss_feed",
@@ -1438,10 +1445,14 @@ class RssReaderPlugin(MaiBotPlugin):
 
         [(url, name)] = found
         self._bot_feeds.remove_feed(stream_id, url)
-        self._bot_feeds.save()
+        try:
+            self._bot_feeds.save()
+        except OSError as exc:
+            self._bot_feeds.add_feed(stream_id, url, name)
+            return {"content": f"无法取消 RSS 订阅：改动没能写盘（{exc}），仍在推送：{name or url}（{url}）"}
         if url not in self._collect_feed_index():
             self._state.forget_feed(url)
-            await self._state.save()
+            await self._save_state_after_a_tool()
         still = "，但配置文件里也有这个源，仍会继续推送" if self._has_effective_feed_url(stream_id, url) else ""
         return {"content": f"已取消当前聊天流的 RSS 订阅：{name or url}（{url}）{still}"}
 

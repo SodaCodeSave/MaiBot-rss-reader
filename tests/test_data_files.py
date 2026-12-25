@@ -237,7 +237,8 @@ def test_the_state_file_is_written_beside_the_loop_and_in_order(tmp_path, monkey
         unload = asyncio.create_task(plugin.on_unload())
         await asyncio.sleep(0.2)
         assert not first.done() and not second.done() and not unload.done()
-        first.cancel()  # 被取消的那一次也照样写完，不打乱先后
+        second.cancel()  # 还在排队就被取消的那一次也照样写完：里面是投递过的记录
+        await asyncio.sleep(0)
         release.set()
         await asyncio.wait([first, second, unload])
         assert [item.id for item in RssState(bench.data / STATE).pending(CHAT_A)] == ["1"] and len(calls) == 2

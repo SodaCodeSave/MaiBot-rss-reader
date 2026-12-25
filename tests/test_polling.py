@@ -529,19 +529,64 @@ def test_adding_a_feed_gives_up_before_the_host_does(tmp_path, server, monkeypat
     assert gone.wait(5)  # 子进程也结束了
 
 
-def test_a_feed_that_could_not_be_saved_is_not_subscribed(tmp_path, server, feed, monkeypatch):
-    real = os.fsync
+def test_each_portion_is_on_disk_before_the_next_goes(tmp_path, server):
+    """两次追加之间被杀掉时，送到了的不会再来一遍。"""
+    server.pages["/feed"] = rss(item(0))
 
-    def full_disk(fd):
-        raise OSError(28, "No space left on device")
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, server.url("/feed"))], max_items_per_feed=40)
+        plugin = await bench.start()
+        await plugin._poll_once()
+        rpc, on_disk = bench.host.rpc, []
+
+        async def watch(method, plugin_id="", payload=None, **kwargs):
+            if payload["capability"] == "maisaka.context.append":
+                on_disk.append(len(RssState(bench.data / "rss_state.json").pending(CHAT_A)))
+            return await rpc(method, plugin_id, payload, **kwargs)
+
+        bench.host.rpc = watch
+        plugin = await bench.start()
+        server.pages["/feed"] = rss(*(item(n) for n in range(1, 41)))
+        await plugin._poll_once()
+        assert on_disk == [40, 10]
+
+    asyncio.run(main())
+
+
+def test_on_a_full_disk_the_tools_say_what_is_true(tmp_path, server, feed, monkeypatch, caplog):
+    """订阅没能写盘就是没有改；只有状态没能写盘时，改动算数，状态下一轮再写。"""
+    real = os.fsync
+    writes = []
+
+    def disk(*, fails_at: int):
+        writes.clear()
+
+        def fsync(fd):
+            writes.append(fd)
+            if len(writes) == fails_at:
+                raise OSError(28, "No space left on device")
+            real(fd)
+
+        monkeypatch.setattr(os, "fsync", fsync)
 
     async def main():
         plugin = await Bench(tmp_path, []).start()
-        monkeypatch.setattr(os, "fsync", full_disk)
-        answer = (await plugin.handle_add_rss_feed(feed, stream_id=CHAT_A))["content"]
-        assert "没能写盘" in answer and plugin._feeds_from_bot(CHAT_A) == []
-        monkeypatch.setattr(os, "fsync", real)
-        assert "已为当前聊天流添加" in (await plugin.handle_add_rss_feed(feed, stream_id=CHAT_A))["content"]
+
+        async def add() -> str:
+            return (await plugin.handle_add_rss_feed(feed, stream_id=CHAT_A))["content"]
+
+        async def remove() -> str:
+            return (await plugin.handle_remove_rss_feed(feed, stream_id=CHAT_A))["content"]
+
+        for tool, done, before in ((add, "已为当前聊天流添加", []), (remove, "已取消", [feed])):
+            disk(fails_at=1)
+            assert "没能写盘" in await tool()
+            assert [url for url, _ in plugin._feeds_from_bot(CHAT_A)] == before
+            disk(fails_at=2)
+            assert done in await tool() and len(writes) == 2
+            assert "rss_state.json 没能写盘" in caplog.text
+            caplog.clear()
+            assert [url for url, _ in plugin._feeds_from_bot(CHAT_A)] != before
 
     asyncio.run(main())
 
