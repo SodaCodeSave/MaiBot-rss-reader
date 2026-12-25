@@ -2,13 +2,15 @@
 
 import asyncio
 import json
+import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
 
 from conftest import CHAT_A, Bench, item, rss
-from plugin import RssState
+from plugin import RssItem, RssState
 
 STATE, BOT_FEEDS = "rss_state.json", "rss_bot_feeds.json"
 
@@ -81,7 +83,7 @@ def test_a_file_that_cannot_be_read_is_kept_aside(tmp_path, server, broken, capl
 def test_a_save_that_fails_half_way_leaves_the_old_file(tmp_path, monkeypatch):
     path = tmp_path / STATE
     state = RssState(path)
-    state.save()
+    asyncio.run(state.save())
     before = path.read_bytes()
     real = Path.open
 
@@ -99,7 +101,7 @@ def test_a_save_that_fails_half_way_leaves_the_old_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "open", full_disk)
     with pytest.raises(OSError):
-        state.save()
+        asyncio.run(state.save())
     assert path.read_bytes() == before
 
 
@@ -141,5 +143,58 @@ def test_the_state_file_keeps_the_shape_0_4_3_reads(tmp_path, server):
             "timestamp",  # 0.4.3 按名字读，多出的不看
         }
         assert state["last_fetch"].endswith("+00:00")
+
+    asyncio.run(main())
+
+
+def test_a_long_id_of_0_4_3_is_stored_short_and_does_not_come_again(tmp_path, server):
+    """Google 新闻的 ID 有 914 字。0.4.3 照原样记下，现在换成摘要值：记过的不能因此再来一遍。"""
+    url = server.url("/feed")
+    old, new = ("CBMi" + letter * 910 for letter in "ab")
+    server.pages["/feed"] = rss(*(f"<item><title>{ident[4]}</title><guid>{ident}</guid></item>" for ident in (new, old)))
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, url)])
+        bench.data.mkdir()
+        state = {"seen_ids": [old], "items": [], "last_fetch": "", "initialized": True}
+        (bench.data / STATE).write_text(json.dumps({"feeds": {url: state}}))
+        for _ in range(2):
+            await (await bench.start())._poll_once()
+        [(_, text)] = bench.host.appended
+        assert "### b" in text and "### a" not in text
+        stored = json.loads((bench.data / STATE).read_text())["feeds"][url]
+        ids = stored["seen_ids"] + [entry["id"] for entry in stored["items"]]
+        assert len(set(ids)) == 2 and max(map(len, ids)) < 100
+
+    asyncio.run(main())
+
+
+def test_the_state_file_is_written_beside_the_loop_and_in_order(tmp_path, monkeypatch):
+    """第一次写盘卡在 fsync 上：循环照样转，后一次等它写完再写，卸载插件也等。"""
+    release = threading.Event()
+    calls = []
+    real = os.fsync
+
+    def slow(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            release.wait(5)
+        real(fd)
+
+    async def main():
+        bench = Bench(tmp_path, [])
+        plugin = await bench.start()
+        monkeypatch.setattr(os, "fsync", slow)
+        first = asyncio.create_task(plugin._state.save())
+        await asyncio.sleep(0)
+        plugin._state.queue(CHAT_A, [RssItem("1", "t", "l", "s", "d", "n", "u")], max_per_feed=5)
+        second = asyncio.create_task(plugin._state.save())
+        unload = asyncio.create_task(plugin.on_unload())
+        await asyncio.sleep(0.2)
+        assert not first.done() and not second.done() and not unload.done()
+        first.cancel()  # 被取消的那一次也照样写完，不打乱先后
+        release.set()
+        await asyncio.wait([first, second, unload])
+        assert [item.id for item in RssState(bench.data / STATE).pending(CHAT_A)] == ["1"] and len(calls) == 2
 
     asyncio.run(main())

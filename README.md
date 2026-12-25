@@ -148,7 +148,7 @@ name = "IEEE Spectrum 首页"
 - **`/rss` 与 `query_rss_feeds`** 显示的是最近一次轮询的结果，不会当场去拉取
 - **未配置 stream**：`/rss` 命令静默无响应；`query_rss_feeds` 返回「没有 RSS 订阅」提示
 - **双来源订阅**：`config.toml` 中的订阅与麦麦通过 `add_rss_feed` 添加的订阅在运行时合并；后者保存在 `rss_bot_feeds.json`。`remove_rss_feed` 只取消后者
-- **`rss_state.json` 体积**：缓存与等待投递的条目每个源最多两倍 `max_items_per_feed`；已见 ID 按 `max_seen_ids_per_feed`（默认 500）裁剪，先忘掉离开源最久的
+- **`rss_state.json` 体积**：缓存与等待投递的条目每个源最多两倍 `max_items_per_feed`；已见 ID 按 `max_seen_ids_per_feed`（默认 500）裁剪，先忘掉离开源最久的；超过 200 字的 ID 只记摘要值
 
 ### 工具与命令
 

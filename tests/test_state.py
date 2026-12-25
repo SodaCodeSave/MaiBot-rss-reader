@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from plugin import RssItem, RssState
@@ -24,7 +25,7 @@ def test_state_persists(tmp_path: Path):
     path = tmp_path / "rss_state.json"
     state = RssState(path)
     _update(state, 1)
-    state.save()
+    asyncio.run(state.save())
     again = RssState(path)
     assert again.get_cached_items(FEED) == _items(1)
     assert _update(again, 1, 2) == ["id-2"]

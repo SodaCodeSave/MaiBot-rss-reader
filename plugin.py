@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import re
 import shutil
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +67,9 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 # 三十条普通条目不超过约 40,000 字；每一项都顶到截断长度时三十条是九万多字，所以字数也要限
 MAX_ITEMS_PER_APPEND = 30
 MAX_CHARS_PER_APPEND = 40_000
+# 超过这么长的条目 ID 换成摘要值（69 字）。已见列表每个源记 500 个，状态文件每次写盘都整个重写、挡住所有插件
+# 共用的循环：Google 新闻的 ID 有 914 字，恶意源的可以到 2000 字。普通的 ID 与链接在 200 字以内，原样留着
+_MAX_ID_CHARS = 200
 # add_rss_feed 向宿主声明的超时：宿主默认只等 60 秒，而默认配置下一次拉取最多用 70 秒
 _ADD_TIMEOUT_MS = 90_000
 # 其中留给拉取的：单次超时调得再大，也在宿主放弃之前结束，剩 10 秒写两个文件、把回答送回去
@@ -77,6 +82,9 @@ _EXAMPLE_STREAM_IDS = {"0123456789abcdef0123456789abcdef", "fedcba9876543210fedc
 
 _logger = logging.getLogger("plugin.com.0-hz.rss-reader")  # 与 ctx.logger 是同一个
 _Data = TypeVar("_Data")
+# 状态文件在这一个线程里写，一次一个，先后就是调用的先后。实测（2026-12，20 个恶意源的一次轮询）：
+# 文件 7 到 13 MB、写一百次，写盘与 fsync 在循环里要让所有插件共等两三秒
+_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rss-state")
 
 
 # --------------------------------------------------------------------------- #
@@ -154,7 +162,7 @@ async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssIt
     answer = json.loads(output)
     if "error" in answer:
         raise FeedError(answer["error"])
-    return answer["title"], [RssItem(**item) for item in answer["items"]]
+    return answer["title"], [_item_from_dict(item) for item in answer["items"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -329,15 +337,22 @@ def _load_data(path: Path, parse: Callable[[dict[str, Any]], _Data]) -> _Data | 
         return None
 
 
-def _save_data(path: Path, payload: dict[str, Any], *, indent: int | None = None) -> None:
+def _write_file(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f"{path.name}.tmp")
     with temp_path.open("w", encoding="utf-8") as file:
-        file.write(json.dumps(payload, ensure_ascii=False, indent=indent))
+        file.write(text)
         file.flush()
         # 不先落盘，断电后可能是个空文件：订阅与待送的条目就都没了
         os.fsync(file.fileno())
     os.replace(temp_path, path)
+
+
+def _short_id(item_id: str) -> str:
+    """条目 ID 存下和比较时的样子。子进程给的与 0.4.3 存下的长 ID 都经过这里，记过的才认得。"""
+    if len(item_id) <= _MAX_ID_CHARS:
+        return item_id
+    return "hash:" + hashlib.sha256(item_id.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -358,7 +373,7 @@ class FeedState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FeedState:
         return cls(
-            seen_ids=[str(x) for x in data.get("seen_ids", [])],
+            seen_ids=[_short_id(str(x)) for x in data.get("seen_ids", [])],
             items=list(data.get("items", [])),
             last_fetch=str(data.get("last_fetch", "") or ""),
             initialized=bool(data.get("initialized", False)),
@@ -367,7 +382,7 @@ class FeedState:
 
 def _item_from_dict(data: dict[str, Any]) -> RssItem:
     return RssItem(
-        id=str(data.get("id", "")),
+        id=_short_id(str(data.get("id", ""))),
         title=str(data.get("title", "")),
         link=str(data.get("link", "")),
         summary=str(data.get("summary", "")),
@@ -424,7 +439,7 @@ class BotFeedsStore:
         streams = {
             stream_id: {"feeds": [entry.to_dict() for entry in feeds]} for stream_id, feeds in self._streams.items()
         }
-        _save_data(self._path, {"version": 1, "streams": streams}, indent=2)
+        _write_file(self._path, json.dumps({"version": 1, "streams": streams}, ensure_ascii=False, indent=2))
 
     def all_stream_ids(self) -> set[str]:
         return set(self._streams.keys())
@@ -462,7 +477,7 @@ class BotFeedsStore:
 
 
 class RssState:
-    """各源的已见列表与缓存，和还没有送进聊天的条目。改动由调用者 ``save``。"""
+    """各源的已见列表与缓存，和还没有送进聊天的条目。改动由调用者 ``await save()``。"""
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -482,12 +497,15 @@ class RssState:
             },
         )
 
-    def save(self) -> None:
+    async def save(self) -> None:
+        """内容在调用时就定下（编码在循环里做，之后的改动不会混进来），写盘在 _WRITER 里。"""
         payload = {
             "feeds": {url: state.to_dict() for url, state in self._feeds.items()},
-            "pending": {stream_id: [asdict(item) for item in items] for stream_id, items in self._pending.items()},
+            "pending": {stream_id: [vars(item) for item in items] for stream_id, items in self._pending.items()},
         }
-        _save_data(self._path, payload)
+        text = json.dumps(payload, ensure_ascii=False)
+        # shield：等它的任务被取消时，这一次照样写完
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(_WRITER, _write_file, self._path, text))
 
     def queue(self, stream_id: str, new_items: Sequence[RssItem], *, max_per_feed: int) -> None:
         """把一个源的新条目（新的在前）排到这个聊天的队尾。
@@ -1057,6 +1075,8 @@ class RssReaderPlugin(MaiBotPlugin):
 
     async def on_unload(self) -> None:
         self._stop_poll_loop()
+        # 排在前面的写盘做完才算卸载完
+        await asyncio.get_running_loop().run_in_executor(_WRITER, lambda: None)
         self.ctx.logger.info("麦麦 RSS 阅读器插件已卸载")
 
     async def on_config_update(self, scope: str, config_data: dict[str, object], version: str) -> None:
@@ -1167,7 +1187,7 @@ class RssReaderPlugin(MaiBotPlugin):
 
         results = await asyncio.gather(*(fetch(url) for url in urls), return_exceptions=True)
 
-        # 拉取要花时间，以现在的订阅为准：期间退订的不再要。从这里到写盘没有 await，
+        # 拉取要花时间，以现在的订阅为准：期间退订的不再要。从这里到定下写盘内容没有 await，
         # 一个条目标为已见与排进待送的队伍总是同一次写盘
         index = self._collect_feed_index()
         for url, result in zip(urls, results):
@@ -1178,7 +1198,7 @@ class RssReaderPlugin(MaiBotPlugin):
                 for stream_id, name in index[url]:
                     # 一次拉取一个源最多带来两倍的条数（见 feed_child.parse），等着的上限不能比它小
                     self._state.queue(stream_id, _named(new_items, name), max_per_feed=2 * cfg.max_items_per_feed)
-        self._state.save()
+        await self._state.save()
 
         # 按“谁还有东西等着”投递，订阅一个不剩的聊天也在内
         for error in await asyncio.gather(*map(self._deliver, self._state.waiting_streams()), return_exceptions=True):
@@ -1204,7 +1224,8 @@ class RssReaderPlugin(MaiBotPlugin):
             feeds = {url for url, _ in self._effective_feeds_for_stream(stream_id)}
             if gone := [item for item in self._state.pending(stream_id) if item.feed_url not in feeds]:
                 self._state.settle(stream_id, gone)
-                self._state.save()
+                await self._state.save()
+                continue  # 写盘时订阅可能又变了：重看一遍再取下一份
             portion = _next_portion(self._state.pending(stream_id), rss_cfg)
             if not portion:
                 break
@@ -1222,7 +1243,7 @@ class RssReaderPlugin(MaiBotPlugin):
                 self.ctx.logger.warning("RSS 新内容没有送进聊天 %s，下一轮再试: %s", stream_id, error)
                 break
             self._state.settle(stream_id, portion)
-            self._state.save()
+            await self._state.save()
             sent += portion
         if not sent:
             return
@@ -1352,7 +1373,7 @@ class RssReaderPlugin(MaiBotPlugin):
         if not polled:
             self._state.forget_feed(normalized_url)
             self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())
-            self._state.save()
+            await self._state.save()
 
         return {"content": f"已为当前聊天流添加 RSS：{display_name}（{normalized_url}）"}
 
@@ -1397,7 +1418,7 @@ class RssReaderPlugin(MaiBotPlugin):
         self._bot_feeds.save()
         if url not in self._collect_feed_index():
             self._state.forget_feed(url)
-            self._state.save()
+            await self._state.save()
         still = "，但配置文件里也有这个源，仍会继续推送" if self._has_effective_feed_url(stream_id, url) else ""
         return {"content": f"已取消当前聊天流的 RSS 订阅：{name or url}（{url}）{still}"}
 

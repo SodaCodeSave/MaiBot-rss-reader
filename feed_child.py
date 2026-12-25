@@ -44,7 +44,8 @@ except ImportError as exc:
 _MAX_SUMMARY_CHARS = 500
 _MAX_TITLE_CHARS = 300  # 最长 239
 _MAX_DATE_CHARS = 100  # RFC 822 与 ISO 的日期都不到 40
-# 最长的链接 956、条目 ID 914（Google 新闻）。更长的 ID 改用摘要值：截断会让两个条目变成同一个
+# 最长的链接 956、条目 ID 914（Google 新闻）。更长的 ID 改用摘要值：截断会让两个条目变成同一个。
+# 插件存盘时另有更短的上限（plugin._short_id），算法相同
 _MAX_URL_CHARS = 2000
 
 # NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
