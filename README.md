@@ -43,6 +43,8 @@ MaiBot 第三方插件：订阅 RSS 源，将新内容注入 Maisaka 上下文�
 3. **重启 MaiBot 一次**——`_manifest.json` 中声明的 `feedparser` 与 `httpx` 会由 Host 自动安装到运行环境
 4. 在 WebUI 或 `config.toml` 中启用插件并配置 RSS 源
 
+从 0.4.3 及更早版本升级、要用 WebUI 更新、而插件目录里没有 `.git` 时：更新前先把插件目录里的 `rss_state.json` 与 `rss_bot_feeds.json` 复制到 `data/plugins/com.0-hz.rss-reader/`（这种更新会把旧目录整个挪进备份，只带走配置）。
+
 若日志仍报「缺少依赖 feedparser」，可在 MaiBot 同一 Python 环境中手动安装：
 
 ```bash
@@ -123,13 +125,13 @@ name = "IEEE Spectrum 首页"
 - 每一跳（含重定向）只解析一次域名，检查过的地址就是实际连接的地址；经 `HTTP(S)_PROXY` 代理时域名由代理解析，只能按本机的解析结果检查
 - 确有需要访问内网 RSS 或 http 源时，请在配置中**显式**开启对应开关
 
-被拦截的源轮询时会失败，并在日志中 warning；让麦麦用 `remove_rss_feed` 取消即可。
+被拦截的源轮询时会失败，并在日志中 warning。麦麦自己添加的，让它用 `remove_rss_feed` 取消；写在配置文件里的（比如 Tailscale 的 `100.x` 地址）只有管理员能删，或打开 `allow_private_networks`。
 
 ### 一个源最多用多少
 
 每个源在单独的子进程（`feed_child.py`）里拉取和解析，超出上限的只是这个源这一轮失败，日志里有一行原因：
 
-- 解压后 32 MiB（见过的最大的播客源是 20 MiB）、30 秒 CPU、512 MiB 内存（Windows 没有后两项）
+- 解压后 32 MiB（见过的最大的播客源是 20 MiB）、30 秒 CPU、512 MiB 内存（Windows 没有后两项，macOS 没有内存这一项）
 - 从开始到解析完，`request_timeout_seconds` 的两倍再加 30 秒（默认 70 秒）
 - `add_rss_feed` 里的那一次拉取最多 80 秒，不随 `request_timeout_seconds` 调大：宿主只等这个工具 90 秒
 - 只请求并接受一层 gzip 或 deflate 压缩；套两层的、br、zstd 一律拒绝。重定向回答的正文不读
