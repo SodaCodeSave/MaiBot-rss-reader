@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -16,10 +17,11 @@ import sys
 import tomllib
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from types import UnionType
-from typing import Any, Protocol, Sequence, Union, get_args, get_origin
+from typing import Any, Protocol, Sequence, TypeVar, Union, get_args, get_origin
 
 from maibot_sdk import Command, CONFIG_RELOAD_SCOPE_SELF, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.config import validate_plugin_config
@@ -65,6 +67,9 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 MAX_ITEMS_PER_APPEND = 30
 CURRENT_CONFIG_VERSION = "1.3.0"
 SHIPPED_CONFIG_TEMPLATE_NAME = "config.default.toml"
+
+_logger = logging.getLogger("plugin.com.0-hz.rss-reader")  # 与 ctx.logger 是同一个
+_Data = TypeVar("_Data")
 
 
 # --------------------------------------------------------------------------- #
@@ -160,13 +165,18 @@ def _render(template: str, **values: Any) -> str:
     return re.sub(r"\{(\w+)\}", lambda match: str(values.get(match[1], match[0])), template)
 
 
-def _parse_published(value: str) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+def _published_timestamp(value: str) -> float:
+    """日期文字（Atom 用 ISO 8601，RSS 2.0 用 RFC 822）换成 UTC 时间戳；没写时区的当作 UTC。
+
+    读不出来的排在所有日期之后。文字由源的主人写，年份可以大到溢出（较旧的 Python 抛 OverflowError）。
+    """
+    for parse in (datetime.fromisoformat, parsedate_to_datetime):
+        try:
+            moment = parse(value)
+        except (ValueError, OverflowError):
+            continue
+        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+    return float("-inf")
 
 
 def parse_keywords(raw: str) -> list[str]:
@@ -204,13 +214,8 @@ def filter_items_by_keywords(items: Sequence[RssItem], keywords: Sequence[str]) 
 
 
 def sort_items_by_published(items: Sequence[RssItem]) -> list[RssItem]:
-    def sort_key(item: RssItem) -> tuple[int, str]:
-        parsed = _parse_published(item.published)
-        if parsed is None:
-            return (0, item.published)
-        return (1, parsed.isoformat())
-
-    return sorted(items, key=sort_key, reverse=True)
+    """新的在前。"""
+    return sorted(items, key=lambda item: _published_timestamp(item.published), reverse=True)
 
 
 def format_item(item: RssItem, templates: _TemplateConfig) -> str:
@@ -297,6 +302,36 @@ class TemplateValues:
 # --------------------------------------------------------------------------- #
 
 
+def _load_data(path: Path, parse: Callable[[dict[str, Any]], _Data]) -> _Data | None:
+    """读回一个数据文件，还没有时返回 None。
+
+    读不出来的改名留在旁边：从空的开始之后，下一次写盘就会盖掉它。
+    """
+    try:
+        return parse(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        aside = path.with_name(f"{path.name}.broken-{datetime.now():%Y%m%d-%H%M%S}")
+        os.replace(path, aside)
+        _logger.error(
+            "%s 的内容读不出来（%s: %s），从空的开始。原文件留在 %s，修好后改回原名并重载插件即可恢复",
+            path, type(exc).__name__, exc, aside.name,
+        )
+        return None
+
+
+def _save_data(path: Path, payload: dict[str, Any], *, indent: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f"{path.name}.tmp")
+    with temp_path.open("w", encoding="utf-8") as file:
+        file.write(json.dumps(payload, ensure_ascii=False, indent=indent))
+        file.flush()
+        # 不先落盘，断电后可能是个空文件：订阅与待送的条目就都没了
+        os.fsync(file.fileno())
+    os.replace(temp_path, path)
+
+
 @dataclass
 class FeedState:
     seen_ids: list[str] = field(default_factory=list)
@@ -367,45 +402,20 @@ class BotFeedsStore:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._streams: dict[str, list[BotFeedEntry]] = {}
-        self.load()
+        self._streams: dict[str, list[BotFeedEntry]] = _load_data(path, self._parse) or {}
 
-    def load(self) -> None:
-        if not self._path.exists():
-            self._streams = {}
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            self._streams = {}
-            return
-        streams_raw = raw.get("streams", {})
-        if not isinstance(streams_raw, dict):
-            self._streams = {}
-            return
-        self._streams = {}
-        for stream_id, payload in streams_raw.items():
-            feeds_raw = payload.get("feeds", []) if isinstance(payload, dict) else []
-            feeds = [
-                BotFeedEntry.from_dict(entry)
-                for entry in feeds_raw
-                if isinstance(entry, dict) and str(entry.get("url", "")).strip()
-            ]
-            if feeds:
-                self._streams[str(stream_id)] = feeds
+    @staticmethod
+    def _parse(raw: dict[str, Any]) -> dict[str, list[BotFeedEntry]]:
+        return {
+            stream_id: [BotFeedEntry.from_dict(entry) for entry in payload["feeds"] if entry.get("url")]
+            for stream_id, payload in raw["streams"].items()
+        }
 
     def save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1,
-            "streams": {
-                stream_id: {"feeds": [entry.to_dict() for entry in feeds]}
-                for stream_id, feeds in self._streams.items()
-            },
+        streams = {
+            stream_id: {"feeds": [entry.to_dict() for entry in feeds]} for stream_id, feeds in self._streams.items()
         }
-        temp_path = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp_path, self._path)
+        _save_data(self._path, {"version": 1, "streams": streams}, indent=2)
 
     def all_stream_ids(self) -> set[str]:
         return set(self._streams.keys())
@@ -450,30 +460,25 @@ class RssState:
         self._feeds: dict[str, FeedState] = {}
         # 聊天流 → 还没有送到的新条目，旧的在前。0.4.3 及更早的文件没有它，它们读这个文件时也不看它
         self._pending: dict[str, list[RssItem]] = {}
-        self.load()
+        if loaded := _load_data(path, self._parse):
+            self._feeds, self._pending = loaded
 
-    def load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        self._feeds = {url: FeedState.from_dict(state) for url, state in raw.get("feeds", {}).items()}
-        self._pending = {
-            stream_id: [_item_from_dict(item) for item in items]
-            for stream_id, items in raw.get("pending", {}).items()
-        }
+    @staticmethod
+    def _parse(raw: dict[str, Any]) -> tuple[dict[str, FeedState], dict[str, list[RssItem]]]:
+        return (
+            {url: FeedState.from_dict(state) for url, state in raw["feeds"].items()},
+            {
+                stream_id: [_item_from_dict(item) for item in items]
+                for stream_id, items in raw.get("pending", {}).items()
+            },
+        )
 
     def save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "feeds": {url: state.to_dict() for url, state in self._feeds.items()},
             "pending": {stream_id: [asdict(item) for item in items] for stream_id, items in self._pending.items()},
         }
-        temp_path = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp_path, self._path)
+        _save_data(self._path, payload)
 
     def queue(self, stream_id: str, new_items: Sequence[RssItem], *, max_per_feed: int) -> None:
         """把一个源的新条目（新的在前）排到这个聊天的队尾。
@@ -1013,10 +1018,24 @@ class RssReaderPlugin(MaiBotPlugin):
             restored = _load_config_dict_from_disk(self._plugin_dir)
             if restored is not None:
                 self.set_plugin_config(restored)
-        self._state = RssState(self._plugin_dir / "rss_state.json")
-        self._bot_feeds = BotFeedsStore(self._plugin_dir / "rss_bot_feeds.json")
+        self._state = RssState(self._data_file("rss_state.json"))
+        self._bot_feeds = BotFeedsStore(self._data_file("rss_bot_feeds.json"))
         self._poll_task = asyncio.create_task(self._poll_loop())
         self.ctx.logger.info("麦麦 RSS 阅读器插件已加载")
+
+    def _data_file(self, name: str) -> Path:
+        """数据放在宿主分配的数据目录。0.4.3 及更早放在代码目录里，更新会换掉它：第一次启动时搬过来。"""
+        path = Path(self.ctx.paths.data_dir) / name
+        old = self._plugin_dir / name
+        if old.exists() and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # 两个目录可以在不同的挂载上，不能直接改名；先写成别的名字，中断时不留下半个文件
+            temp_path = path.with_name(f"{name}.tmp")
+            shutil.copyfile(old, temp_path)
+            os.replace(temp_path, path)
+            old.unlink()
+            self.ctx.logger.info("已把 %s 从插件目录搬到 %s", name, path)
+        return path
 
     async def on_unload(self) -> None:
         self._stop_poll_loop()
