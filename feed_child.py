@@ -5,7 +5,7 @@
 杀掉时也会结束），CPU 时间与内存由内核限制，超出时死的是这个子进程，不是所有插件共用的那个进程。
 
 协议：参数是父进程的 sys.path（JSON）；stdin 是一个 JSON 对象（见 ``_answer``）；stdout 是回答：
-``{"title": …, "items": […]}`` 或 ``{"error": "可以直接给麦麦看的原因"}``。
+``{"title": …, "items": […], "ids": […]}`` 或 ``{"error": "可以直接给麦麦看的原因"}``。
 """
 
 from __future__ import annotations
@@ -45,9 +45,10 @@ except ImportError as exc:
 _MAX_SUMMARY_CHARS = 500
 _MAX_TITLE_CHARS = 300  # 最长 239
 _MAX_DATE_CHARS = 100  # RFC 822 与 ISO 的日期都不到 40
-# 最长的链接 956、条目 ID 914（Google 新闻）。更长的 ID 改用摘要值：截断会让两个条目变成同一个。
-# 插件存盘时另有更短的上限（plugin._short_id），算法相同
-_MAX_URL_CHARS = 2000
+_MAX_URL_CHARS = 2000  # 最长的链接 956
+# 更长的条目 ID 改用摘要值：截断会让两个条目变成同一个。上限与算法都和 plugin._short_id 相同，在这里就换：
+# 回答里带着几百个 ID，插件要在所有插件共用的循环里读它。500 个 2000 字的四字节字符是 12 MB，200 字的 1.2 MB
+_MAX_ID_CHARS = 200
 
 # NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
@@ -250,7 +251,7 @@ def _entry_moment(entry: Any) -> int | None:
 def _entry_id(entry: Any, feed_url: str) -> str:
     """条目的身份。已见列表存在盘上，规则一变旧条目就会再来一遍。"""
     found = str(entry.get("id") or "").strip() or str(entry.get("link") or "").strip()
-    if found and len(found) <= _MAX_URL_CHARS:
+    if found and len(found) <= _MAX_ID_CHARS:
         return found
     title = str(entry.get("title") or "").strip()
     identity = found or f"{feed_url}|{title}|{_entry_date(entry)}"
@@ -265,9 +266,10 @@ def _entry_summary(entry: Any) -> str:
     return ""
 
 
-def parse(content: bytes, url: str, *, max_items: int) -> dict[str, Any]:
+def parse(content: bytes, url: str, *, max_items: int, max_ids: int) -> dict[str, Any]:
     """解析出 feed 标题与条目：按日期最新的 max_items 个（新的在前），接着是源里排在最前的 max_items 个
-    里还没有的。同一个 ID 只留一条，所以最多两倍。"""
+    里还没有的。同一个 ID 只留一条，所以最多两倍。ids 是按日期最新的 max_ids 个条目的 ID（新的在前），
+    插件第一次见到这个源时拿它当基线。"""
     # 直接给 bytes 的话，feedparser 会先拿它当文件名去打开：正文是 /dev/zero 的源会读个没完
     parsed = feedparser.parse(BytesIO(content))
     if not parsed.get("version") and not parsed.entries:
@@ -292,7 +294,8 @@ def parse(content: bytes, url: str, *, max_items: int) -> dict[str, Any]:
                 "feed_name": title,
                 "feed_url": url,
             }
-    return {"title": title, "items": list(items.values())}
+    ids = dict.fromkeys(_entry_id(entry, url) for _, entry in newest[:max_ids])
+    return {"title": title, "items": list(items.values()), "ids": list(ids)}
 
 
 # --------------------------------------------------------------------------- #
@@ -325,7 +328,7 @@ def _answer(request: dict[str, Any]) -> dict[str, Any]:
             allow_http=request["allow_http"],
             allow_private_networks=request["allow_private_networks"],
         )
-        return parse(content, url, max_items=request["max_items"])
+        return parse(content, url, max_items=request["max_items"], max_ids=request["max_ids"])
     except Refused as exc:
         reason = str(exc)
     except httpx.HTTPStatusError as exc:

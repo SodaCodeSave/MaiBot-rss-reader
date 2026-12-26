@@ -68,8 +68,9 @@ DEFAULT_MAX_SEEN_IDS_PER_FEED = 500
 MAX_ITEMS_PER_APPEND = 30
 MAX_CHARS_PER_APPEND = 40_000
 # 超过这么长的条目 ID 换成摘要值（69 字）。已见列表每个源记 500 个，状态文件每次写盘都整个重写，编码时挡住
-# 所有插件共用的循环。实测（2026-12）20 个恶意源：2000 字的 ID 原样存，文件 74 MB；都在 200 字以内时
-# 13 MB，每次停顿不到 0.15 秒（所有文字都是四字节字符时 31 MB、0.2 秒）。Google 新闻的 ID 有 914 字，换掉；更短的与 0.4.3 存下的一模一样
+# 所有插件共用的循环。实测（2026-12）20 个恶意源，文字是汉字、链接是 ASCII：2000 字的 ID 原样存，文件
+# 74 MB；都在 200 字以内时 13 MB，每次停顿不到 0.15 秒。所有文字都是四字节字符时 31 MB、0.2 秒。
+# Google 新闻的 ID 有 914 字，换掉；更短的与 0.4.3 存下的一模一样。feed_child._MAX_ID_CHARS 与它相同
 _MAX_ID_CHARS = 200
 # add_rss_feed 向宿主声明的超时：宿主默认只等 60 秒，而默认配置下一次拉取最多用 70 秒
 _ADD_TIMEOUT_MS = 90_000
@@ -83,8 +84,8 @@ _EXAMPLE_STREAM_IDS = {"0123456789abcdef0123456789abcdef", "fedcba9876543210fedc
 
 _logger = logging.getLogger("plugin.com.0-hz.rss-reader")  # 与 ctx.logger 是同一个
 _Data = TypeVar("_Data")
-# 状态文件在这一个线程里写，一次一个，先后就是调用的先后。实测（2026-12，20 个恶意源的一次轮询）：
-# 文件 7 到 13 MB、写一百次，写盘与 fsync 在循环里要让所有插件共等两三秒
+# 状态文件在这一个线程里写，一次一个，先后就是调用的先后。实测（2026-12，20 个恶意源的一次轮询，文字是
+# 汉字）：文件 7 到 13 MB、写一百次，写盘与 fsync 在循环里要让所有插件共等两三秒；全是四字节字符时文件更大
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rss-state")
 
 
@@ -122,8 +123,8 @@ class FeedError(Exception):
     """拉取或解析没有成功；文字可以直接给麦麦看。"""
 
 
-async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssItem]]:
-    """在子进程里拉取并解析一个源，返回 (feed 标题, 条目)。取消本协程会结束子进程。"""
+async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssItem], list[str]]:
+    """在子进程里拉取并解析一个源，返回 (feed 标题, 条目, 整个源里最新的那些 ID)。取消本协程会结束子进程。"""
     # 一个源从开始到解析完的总时长：下载给单次超时的两倍，解析给它的 CPU 上限
     wall_seconds = 2 * cfg.request_timeout_seconds + _CHILD_LIMITS["cpu_seconds"]
     request = {
@@ -132,6 +133,7 @@ async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssIt
         "allow_http": cfg.allow_http,
         "allow_private_networks": cfg.allow_private_networks,
         "max_items": cfg.max_items_per_feed,
+        "max_ids": cfg.max_seen_ids_per_feed,
         "wall_seconds": wall_seconds,
         **_CHILD_LIMITS,
     }
@@ -163,7 +165,7 @@ async def fetch_feed(url: str, cfg: EffectiveRssConfig) -> tuple[str, list[RssIt
     answer = json.loads(output)
     if "error" in answer:
         raise FeedError(answer["error"])
-    return answer["title"], [_item_from_dict(item) for item in answer["items"]]
+    return answer["title"], [_item_from_dict(item) for item in answer["items"]], answer["ids"]
 
 
 # --------------------------------------------------------------------------- #
@@ -563,9 +565,17 @@ class RssState:
     def get_cached_items(self, feed_url: str) -> list[RssItem]:
         return [_item_from_dict(item) for item in self.get_feed_state(feed_url).items]
 
-    def update_feed(self, feed_url: str, fetched: list[RssItem], *, max_seen_ids: int) -> list[RssItem]:
-        """记下这次拉到的条目，返回没见过的；第一次只建立基线，返回空。"""
+    def update_feed(
+        self, feed_url: str, fetched: list[RssItem], ids: Sequence[str], *, max_seen_ids: int
+    ) -> list[RssItem]:
+        """记下这次拉到的条目，返回没见过的；第一次只建立基线，返回空。
+
+        ids 是整个源里最新的那些（新的在前），只有基线用它：只记拉到的几十条时，源里删掉一条，
+        后面的旧条目就顶上来，成了新的。
+        """
         state = self.get_feed_state(feed_url)
+        if not state.initialized:
+            state.seen_ids = [_short_id(item_id) for item_id in reversed(ids)]
         seen = set(state.seen_ids)
         new_items = [item for item in fetched if item.id not in seen] if state.initialized else []
         # 按最后一次在源里见到的先后排：超出上限时先忘掉离开得最久的
@@ -1200,7 +1210,7 @@ class RssReaderPlugin(MaiBotPlugin):
             return
         gate = asyncio.Semaphore(cfg.max_concurrent_fetches)
 
-        async def fetch(url: str) -> tuple[str, list[RssItem]]:
+        async def fetch(url: str) -> tuple[str, list[RssItem], list[str]]:
             async with gate:
                 return await fetch_feed(url, cfg)
 
@@ -1213,7 +1223,8 @@ class RssReaderPlugin(MaiBotPlugin):
             if isinstance(result, BaseException):
                 self.ctx.logger.warning("拉取 RSS 失败 url=%s: %s", url, result)
             elif url in index:
-                new_items = self._state.update_feed(url, result[1], max_seen_ids=self._max_seen_ids())
+                _, items, ids = result
+                new_items = self._state.update_feed(url, items, ids, max_seen_ids=self._max_seen_ids())
                 for stream_id, name in index[url]:
                     # 一次拉取一个源最多带来两倍的条数（见 feed_child.parse），等着的上限不能比它小
                     self._state.queue(stream_id, _named(new_items, name), max_per_feed=2 * cfg.max_items_per_feed)
@@ -1377,7 +1388,7 @@ class RssReaderPlugin(MaiBotPlugin):
 
         try:
             async with asyncio.timeout(_ADD_FETCH_SECONDS):
-                title, items = await fetch_feed(normalized_url, self._rss())
+                title, items, ids = await fetch_feed(normalized_url, self._rss())
         except FeedError as exc:
             return {"content": f"无法添加 RSS：{exc}（{normalized_url}）"}
         except TimeoutError:
@@ -1395,7 +1406,7 @@ class RssReaderPlugin(MaiBotPlugin):
             return {"content": f"无法添加 RSS：订阅没能写盘（{exc}）"}
         if not polled:
             self._state.forget_feed(normalized_url)
-            self._state.update_feed(normalized_url, items, max_seen_ids=self._max_seen_ids())
+            self._state.update_feed(normalized_url, items, ids, max_seen_ids=self._max_seen_ids())
             await self._save_state_after_a_tool()
 
         return {"content": f"已为当前聊天流添加 RSS：{display_name}（{normalized_url}）"}

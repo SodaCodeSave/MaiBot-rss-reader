@@ -41,9 +41,10 @@ def limits(monkeypatch):
 
 def test_a_feed(server):
     server.pages["/feed"] = rss(item(1), item(2))
-    title, items = _fetch(server.url("/feed"))
+    title, items, ids = _fetch(server.url("/feed"), max_items_per_feed=1)
     assert title == "测试源"
-    assert [entry.id for entry in items] == ["id-1", "id-2"]
+    assert ids == ["id-1", "id-2"]
+    assert [entry.id for entry in items] == ["id-1"]
     assert items[0].feed_url == server.url("/feed")
 
 

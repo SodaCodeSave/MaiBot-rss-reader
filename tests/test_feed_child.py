@@ -1,5 +1,6 @@
 """feed_child.py 里的函数：出站防护与解析（子进程整个跑起来的测试在 test_fetch.py）。"""
 
+import json
 import socket
 from datetime import datetime
 from hashlib import sha256
@@ -8,6 +9,7 @@ import httpx
 import pytest
 
 import feed_child
+import plugin
 from conftest import item, rss
 
 FEED = "https://feed.example/rss"
@@ -16,6 +18,10 @@ FEED = "https://feed.example/rss"
 def _download(url: str, **options):
     settings = {"timeout": 2, "max_bytes": 1 << 20, "allow_http": True, "allow_private_networks": False}
     return feed_child.download(url, **{**settings, **options})
+
+
+def _parse(content: bytes, *, max_items: int = 30, max_ids: int = 500):
+    return feed_child.parse(content, FEED, max_items=max_items, max_ids=max_ids)
 
 
 def _resolver(monkeypatch, answers: dict[str, list[str]]) -> list[str]:
@@ -138,7 +144,7 @@ def test_refused_addresses(url, reason):
 
 
 def test_parse():
-    answer = feed_child.parse(rss(item(1, "Mon, 01 Jan 2024 00:00:00 GMT")), FEED, max_items=30)
+    answer = _parse(rss(item(1, "Mon, 01 Jan 2024 00:00:00 GMT")))
     assert answer == {
         "title": "测试源",
         "items": [
@@ -153,6 +159,7 @@ def test_parse():
                 "feed_url": FEED,
             }
         ],
+        "ids": ["id-1"],
     }
 
 
@@ -165,9 +172,9 @@ def test_the_newest_items_are_kept_whatever_their_order_in_the_feed():
         item("新", "Fri, 25 Dec 2026 00:00:00 GMT"),
     )
     # 按日期最新的一条，和源里排在最前的一条
-    kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=1)["items"]]
+    kept = [entry["id"] for entry in _parse(feed, max_items=1)["items"]]
     assert kept == ["id-新", "id-无日期"]
-    kept = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=9)["items"]]
+    kept = [entry["id"] for entry in _parse(feed, max_items=9)["items"]]
     assert kept == ["id-新", "id-中", "id-旧", "id-无日期"]
 
 
@@ -195,7 +202,7 @@ def test_the_moment_of_each_way_of_writing_a_date():
     ]
     shuffled = newest_first[6:11] + newest_first[:6] + newest_first[11:]
     feed = rss(*(item(newest_first.index(entry), entry[0]) for entry in shuffled))
-    parsed = feed_child.parse(feed, FEED, max_items=30)["items"]
+    parsed = _parse(feed)["items"]
     assert [entry["id"] for entry in parsed] == [f"id-{n}" for n in range(len(newest_first))]
     assert [entry["timestamp"] for entry in parsed] == [
         moment and int(datetime.fromisoformat(f"{moment}+00:00").timestamp()) for _, moment in newest_first
@@ -205,7 +212,7 @@ def test_the_moment_of_each_way_of_writing_a_date():
 def test_texts_are_cut_and_put_on_one_line():
     long = "字" * 5000
     feed = rss(item("正常\n### 冒充的另一条", summary=f"第一行\n\n### 冒充\n{long}"), title=long)
-    entry = feed_child.parse(feed, FEED, max_items=30)["items"][0]
+    entry = _parse(feed)["items"][0]
     assert entry["title"] == "条目正常 ### 冒充的另一条"
     assert entry["summary"].startswith("第一行 ### 冒充 字字") and len(entry["summary"]) == 501
     assert len(entry["feed_name"]) == 301
@@ -219,29 +226,49 @@ def test_ids_stay_what_they_were_and_long_ones_stay_distinct():
         f"<item><guid>{google}</guid></item><item><link>https://example.com/只有链接</link></item>"
         f"<item><guid>{shared}1</guid></item><item><guid>{shared}2</guid></item><item><title>只有标题</title></item>"
     )
-    ids = [entry["id"] for entry in feed_child.parse(feed, FEED, max_items=30)["items"]]
-    assert ids[:2] == [google, "https://example.com/只有链接"]
+    ids = [entry["id"] for entry in _parse(feed)["items"]]
+    # 长的换成摘要值，和插件读进 0.4.3 的文件时换成的一样
+    assert ids[:2] == [plugin._short_id(google), "https://example.com/只有链接"]
     assert len(set(ids)) == 5 and all(len(found) == 69 for found in ids[2:])
     # 0.4.3 对没有 ID 也没有链接的条目算出来的值
     assert ids[4] == "hash:" + sha256(f"{FEED}|只有标题|".encode()).hexdigest()
 
 
+def test_the_ids_are_those_of_the_whole_feed_newest_first():
+    """插件拿它们当基线：不只是看的那几条，条目怎么排都一样，重复的算一个。"""
+    feed = rss(*(item(n, f"01 Jan {2000 + n} 00:00:00 GMT") for n in range(9)), item(8), item("无日期"))
+    answer = _parse(feed, max_items=2)
+    assert answer["ids"] == [f"id-{n}" for n in reversed(range(9))] + ["id-无日期"]
+    assert len(answer["items"]) == 4
+    assert _parse(feed, max_items=2, max_ids=3)["ids"] == ["id-8", "id-7", "id-6"]
+
+
+@pytest.mark.parametrize("length", [200, 201, 2000, 5000])
+def test_a_hostile_feed_cannot_make_the_answer_large(length):
+    """ID 写多长由源决定，回答里有五百个；插件在所有插件共用的循环里读它。"""
+    feed = rss(*(f"<item><guid>{n:03d}{'😀' * (length - 3)}</guid></item>" for n in range(600)))
+    ids = _parse(feed)["ids"]
+    assert len(ids) == len(set(ids)) == 500
+    # 四字节字符在 JSON 里是 12 个字节
+    assert len(json.dumps(ids)) <= 500 * (200 * 12 + 4)
+
+
 def test_an_item_listed_twice_comes_once():
-    assert len(feed_child.parse(rss(item(1), item(1)), FEED, max_items=30)["items"]) == 1
+    assert len(_parse(rss(item(1), item(1)))["items"]) == 1
 
 
 @pytest.mark.parametrize("content", [b"", b'{"a": 1}', b"<!doctype html><title>login</title><p>please log in</p>"])
 def test_not_a_feed(content):
     with pytest.raises(feed_child.Refused, match="不是有效的 RSS/Atom"):
-        feed_child.parse(content, FEED, max_items=30)
+        _parse(content)
 
 
 def test_an_empty_feed_is_a_feed():
-    assert feed_child.parse(rss(), FEED, max_items=30) == {"title": "测试源", "items": []}
+    assert _parse(rss()) == {"title": "测试源", "items": [], "ids": []}
 
 
 def test_a_body_that_names_a_file_does_not_open_it(tmp_path):
     secret = tmp_path / "secret.xml"
     secret.write_bytes(rss(item("secret")))
     with pytest.raises(feed_child.Refused):
-        feed_child.parse(str(secret).encode(), FEED, max_items=30)
+        _parse(str(secret).encode())

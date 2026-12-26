@@ -241,6 +241,53 @@ def _titles(bench: Bench) -> list[str]:
     return [line[4:] for line in bench.host.texts(CHAT_A).splitlines() if line.startswith("### ")]
 
 
+async def _follow(bench: Bench, url: str, way: str) -> RssReaderPlugin:
+    """第一次见到一个源：写在配置里，由轮询拉取；或者麦麦用工具添加。"""
+    plugin = await bench.start()
+    if way == "tool":
+        assert "已为当前聊天流添加" in (await plugin.handle_add_rss_feed(url, stream_id=CHAT_A))["content"]
+    await plugin._poll_once()
+    return plugin
+
+
+@pytest.mark.parametrize("way", ["config", "tool"])
+@pytest.mark.parametrize("dated", [True, False])
+def test_an_old_entry_that_moves_up_is_not_new(tmp_path, server, way, dated):
+    """源有 100 条，看的是前 30 条：删掉其中几条，后面的旧条目就顶上来。来了一条新的，只送它。"""
+    url = server.url("/feed")
+    entries = [item(n, f"01 Jan {2100 - n} 00:00:00 GMT" if dated else "") for n in range(100)]
+    server.pages["/feed"] = rss(*entries)
+
+    async def main():
+        bench = Bench(tmp_path, [(CHAT_A, url)] if way == "config" else [])
+        plugin = await _follow(bench, url, way)
+        del entries[3], entries[5:15]
+        server.pages["/feed"] = rss(*entries)
+        await plugin._poll_once()
+        assert bench.host.appended == []
+        server.pages["/feed"] = rss(item("新来的", "01 Jan 2101 00:00:00 GMT" if dated else ""), *entries)
+        await plugin._poll_once()
+        await plugin._poll_once()
+        assert _titles(bench) == ["条目新来的"]
+
+    asyncio.run(main())
+
+
+def test_the_baseline_of_a_very_long_feed_is_bounded(tmp_path, server):
+    """源有 600 条：最多记 500 个，最新的在内；多出来的是最旧的，以后先忘掉的也是旧的。"""
+    url = server.url("/feed")
+    server.pages["/feed"] = rss(*(item(n, f"01 Jan {2600 - n} 00:00:00 GMT") for n in range(600)))
+
+    async def main():
+        plugin = await _follow(Bench(tmp_path, [(CHAT_A, url)]), url, "config")
+        assert plugin._state.get_feed_state(url).seen_ids == [
+            *(f"id-{n}" for n in reversed(range(30, 500))),
+            *(f"id-{n}" for n in range(30)),  # 拉到的条目还是按原来的办法排在最后
+        ]
+
+    asyncio.run(main())
+
+
 def test_a_hot_list_brings_everything_that_enters_it(tmp_path, server):
     """热榜：按名次排，日期是各条最早发表的时候。新上榜的排在最前，日期比榜上的都旧，或者没有日期。
     只看按日期最新的 30 条时，36 条新的只来得了一部分。"""

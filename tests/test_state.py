@@ -11,7 +11,8 @@ def _items(*numbers: int) -> list[RssItem]:
 
 
 def _update(state: RssState, *numbers: int, max_seen_ids: int = 500) -> list[str]:
-    return [item.id for item in state.update_feed(FEED, _items(*numbers), max_seen_ids=max_seen_ids)]
+    items = _items(*numbers)
+    return [item.id for item in state.update_feed(FEED, items, [item.id for item in items], max_seen_ids=max_seen_ids)]
 
 
 def test_first_poll_establishes_baseline_without_new_items(tmp_path: Path):
@@ -47,6 +48,22 @@ def test_an_item_that_stays_is_not_forgotten(tmp_path: Path):
     _update(state, 0, 1, max_seen_ids=50)
     for number in range(2, 200):
         assert _update(state, 0, number, max_seen_ids=50) == [f"id-{number}"]
+
+
+def test_the_baseline_keeps_the_newest_ids_and_all_that_are_shown(tmp_path: Path):
+    """源比上限还长：忘掉的是最旧的，拉到的条目（热榜的前几名可以比谁都旧）一个也不忘。"""
+    state = RssState(tmp_path / "rss_state.json")
+    ids = [f"id-{n}" for n in range(60)]
+    assert state.update_feed(FEED, _items(0, 1, 99), ids[:50], max_seen_ids=50) == []
+    assert sorted(state.get_feed_state(FEED).seen_ids) == sorted([*ids[:49], "id-99"])
+
+
+def test_only_the_first_poll_marks_the_whole_feed_as_seen(tmp_path: Path):
+    """热榜：后来才上榜的先排在没拉到的地方，爬进前几名时照样算新的。"""
+    state = RssState(tmp_path / "rss_state.json")
+    assert state.update_feed(FEED, _items(0), ["id-0", "id-1"], max_seen_ids=50) == []
+    assert state.update_feed(FEED, _items(0), ["id-0", "id-1", "id-2"], max_seen_ids=50) == []
+    assert state.update_feed(FEED, _items(2, 1, 0), ["id-2", "id-1", "id-0"], max_seen_ids=50) == _items(2)
 
 
 def test_the_seen_list_is_bounded_even_when_a_feed_shows_as_many(tmp_path: Path):
