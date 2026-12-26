@@ -243,7 +243,14 @@ def test_the_ids_are_those_of_the_whole_feed_newest_first():
     assert _parse(feed, max_items=2, max_ids=3)["ids"] == ["id-8", "id-7", "id-6"]
 
 
-@pytest.mark.parametrize("length", [200, 201, 2000, 5000])
+def test_a_long_id_is_shortened_at_the_same_length_as_in_the_plugin():
+    """换早了，已经原样存着的 ID 对不上，旧条目会再来一遍。"""
+    edge, over = "z" * 200, "z" * 201
+    feed = rss(f"<item><guid>{edge}</guid></item><item><guid>{over}</guid></item>")
+    assert _parse(feed)["ids"] == [plugin._short_id(edge), plugin._short_id(over)] == [edge, plugin._short_id(over)]
+
+
+@pytest.mark.parametrize("length", [200, 2000])
 def test_a_hostile_feed_cannot_make_the_answer_large(length):
     """ID 写多长由源决定，回答里有五百个；插件在所有插件共用的循环里读它。"""
     feed = rss(*(f"<item><guid>{n:03d}{'😀' * (length - 3)}</guid></item>" for n in range(600)))

@@ -48,6 +48,11 @@ def test_a_feed(server):
     assert items[0].feed_url == server.url("/feed")
 
 
+def test_the_child_is_asked_for_as_many_ids_as_the_plugin_keeps(server):
+    server.pages["/feed"] = rss(*(item(n) for n in range(60)))
+    assert len(_fetch(server.url("/feed"), max_seen_ids_per_feed=50)[2]) == 50
+
+
 def test_a_gzipped_feed_behind_a_redirect(server):
     def moved(request):
         request.send_response(301)
