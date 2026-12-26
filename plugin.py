@@ -578,7 +578,7 @@ class RssState:
             state.seen_ids = [_short_id(item_id) for item_id in reversed(ids)]
         seen = set(state.seen_ids)
         new_items = [item for item in fetched if item.id not in seen] if state.initialized else []
-        # 按最后一次在源里见到的先后排：超出上限时先忘掉离开得最久的
+        # 按最后一次出现在 fetched（看的那几十条）里的先后排：超出上限时先忘掉最久没出现的，它还在源里也照样忘
         current = {item.id: None for item in fetched}
         seen_ids = [item_id for item_id in state.seen_ids if item_id not in current] + list(current)
         state.seen_ids = seen_ids[-max(max_seen_ids, len(current)) :]
